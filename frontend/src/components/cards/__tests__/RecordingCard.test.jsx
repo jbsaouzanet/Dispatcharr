@@ -247,6 +247,23 @@ const setupMocks = ({
 };
 
 describe('RecordingCard', () => {
+  it('offers to open the folder next to Watch', () => {
+    const recording = makeRecording({
+      custom_properties: { file_path: '/data/recordings/koofr/TV/a.mkv' },
+    });
+    setupMocks({ recording });
+    render(<RecordingCard recording={recording} channel={makeChannel()} />);
+    expect(screen.getByText('Open folder')).toBeInTheDocument();
+  });
+
+  it('offers no folder without a file', () => {
+    setupMocks();
+    render(
+      <RecordingCard recording={makeRecording()} channel={makeChannel()} />
+    );
+    expect(screen.queryByText('Open folder')).not.toBeInTheDocument();
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(RecordingCardUtils.stopRecordingById).mockResolvedValue(

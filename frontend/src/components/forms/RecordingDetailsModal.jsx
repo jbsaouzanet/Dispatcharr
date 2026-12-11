@@ -42,6 +42,11 @@ import {
   updateRecordingMetadata,
 } from '../../utils/forms/RecordingDetailsModalUtils.js';
 import { showNotification } from '../../utils/notificationUtils.js';
+import {
+  isOnHost,
+  openFolder,
+  recordingFolderUrl,
+} from '../../utils/hostFolder';
 
 const EpisodeRow = ({
   rec,
@@ -398,6 +403,23 @@ const RecordingDetailsModal = ({
     );
   };
 
+  const folder = isOnHost() && recordingFolderUrl(customProps.file_path);
+
+  const OpenFolder = () => {
+    return (
+      <Button
+        size="xs"
+        variant="default"
+        onClick={(e) => {
+          e.stopPropagation?.();
+          openFolder(folder);
+        }}
+      >
+        Open folder
+      </Button>
+    );
+  };
+
   const Edit = () => {
     return (
       <Button
@@ -495,6 +517,7 @@ const RecordingDetailsModal = ({
             <Group gap={8}>
               {onWatchLive && <WatchLive />}
               {onWatchRecording && <WatchRecording />}
+              {onWatchRecording && folder && <OpenFolder />}
               {canManage && onEdit && isAfter(start, userNow()) && <Edit />}
               {canManage &&
                 (customProps.status === 'completed' ||

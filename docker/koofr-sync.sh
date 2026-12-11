@@ -11,7 +11,9 @@ dispatcharr() {
     if [ -n "$DISPATCHARR_CMD" ]; then
         "$DISPATCHARR_CMD" "$@" </dev/null
     else
-        docker exec -w /app dispatcharr python manage.py koofr_offload "$@" </dev/null
+        # Shell de connexion : lui seul charge la clé secrète de Dispatcharr.
+        "${DOCKER_BIN:-docker}" exec dispatcharr bash -lc \
+            'cd /app && exec python manage.py koofr_offload "$@"' koofr "$@" </dev/null
     fi
 }
 
@@ -24,7 +26,10 @@ for area in Téléchargements Enregistrements; do
 done
 
 # Dispatcharr arrêté : ne rien déplacer.
-list="$(dispatcharr list 2>/dev/null)" || exit 0
+if ! list="$(dispatcharr list 2>/dev/null)"; then
+    say "Dispatcharr ne répond pas, rien déplacé"
+    exit 0
+fi
 
 tidy() { # retire les dossiers vides entre un fichier parti et sa racine
     local dir
@@ -49,13 +54,13 @@ printf '%s\n' "$list" | while IFS=$'\t' read -r tag kind id relative; do
         # Déjà présent dans Koofr : l'original n'est retiré que s'il est identique.
         if ! cmp -s "$source" "$target"; then
             say "différent dans Koofr, laissé en place : $area/$relative"
-        elif dispatcharr moved "$kind" "$id"; then
+        elif dispatcharr moved "$kind" "$id" >/dev/null 2>&1; then
             rm -f "$source" && tidy "$source" "$base"
             say "doublon retiré : $area/$relative"
         fi
     elif [ -f "$source" ]; then
         mkdir -p "$(dirname "$target")" && mv -n "$source" "$target" || continue
-        if dispatcharr moved "$kind" "$id"; then
+        if dispatcharr moved "$kind" "$id" >/dev/null 2>&1; then
             tidy "$source" "$base"
             say "déplacé : $area/$relative"
         else
@@ -63,6 +68,6 @@ printf '%s\n' "$list" | while IFS=$'\t' read -r tag kind id relative; do
             say "échec, remis en place : $area/$relative"
         fi
     elif [ -f "$target" ]; then
-        dispatcharr moved "$kind" "$id" && say "emplacement noté : $area/$relative"
+        dispatcharr moved "$kind" "$id" >/dev/null 2>&1 && say "emplacement noté : $area/$relative"
     fi
 done

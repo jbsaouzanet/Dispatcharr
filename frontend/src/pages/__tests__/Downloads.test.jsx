@@ -9,6 +9,7 @@ import {
 import { MantineProvider } from '@mantine/core';
 import DownloadsPage from '../Downloads';
 import API from '../../api';
+import { openFolder } from '../../utils/hostFolder';
 
 vi.mock('../../api', () => ({
   default: {
@@ -17,6 +18,11 @@ vi.mock('../../api', () => ({
     retryDownload: vi.fn(),
     deleteDownload: vi.fn(),
   },
+}));
+
+vi.mock('../../utils/hostFolder', async (original) => ({
+  ...(await original()),
+  openFolder: vi.fn(),
 }));
 
 const item = (fields) => ({
@@ -91,6 +97,24 @@ describe('DownloadsPage', () => {
     renderPage();
 
     expect(await screen.findByText('Fichier supprimé')).toBeInTheDocument();
+  });
+
+  it('opens the folder of a finished download', async () => {
+    API.getDownloads.mockResolvedValue([
+      item({
+        status: 'done',
+        file_exists: true,
+        relative_path: 'koofr/Films/Dune.mkv',
+      }),
+    ]);
+    renderPage();
+
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Ouvrir le dossier' })
+    );
+    expect(openFolder).toHaveBeenCalledWith(
+      'dispatcharr-dossier://ouvrir/telechargements/koofr/Films/Dune.mkv'
+    );
   });
 
   it('asks before deleting a file', async () => {

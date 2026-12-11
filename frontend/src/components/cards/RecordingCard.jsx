@@ -42,6 +42,11 @@ import {
   runComSkip,
   stopRecordingById,
 } from './../../utils/cards/RecordingCardUtils.js';
+import {
+  isOnHost,
+  openFolder,
+  recordingFolderUrl,
+} from '../../utils/hostFolder';
 
 const areRecordingPropsEqual = (prev, next) => {
   const pr = prev.recording;
@@ -60,6 +65,7 @@ const areRecordingPropsEqual = (prev, next) => {
     pcp.poster_logo_id === ncp.poster_logo_id &&
     pcp.poster_url === ncp.poster_url &&
     pcp.file_url === ncp.file_url &&
+    pcp.file_path === ncp.file_path &&
     pcp.output_file_url === ncp.output_file_url &&
     pcp.comskip?.status === ncp.comskip?.status &&
     pcp.program?.title === ncp.program?.title &&
@@ -307,6 +313,23 @@ const RecordingCard = ({
     );
   };
 
+  const folder = isOnHost() && recordingFolderUrl(customProps.file_path);
+
+  const OpenFolder = () => {
+    return (
+      <Button
+        size="xs"
+        variant="default"
+        onClick={(e) => {
+          e.stopPropagation?.();
+          openFolder(folder);
+        }}
+      >
+        Open folder
+      </Button>
+    );
+  };
+
   const MainCard = (
     <Card
       shadow="sm"
@@ -503,6 +526,7 @@ const RecordingCard = ({
             {isInProgress && <WatchLive />}
 
             {!isUpcoming && <WatchRecording />}
+            {!isUpcoming && folder && <OpenFolder />}
             {canManage &&
               !isUpcoming &&
               (customProps?.status === 'completed' ||

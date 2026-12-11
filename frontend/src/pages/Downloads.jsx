@@ -14,6 +14,7 @@ import {
 } from '@mantine/core';
 import API from '../api';
 import ConfirmationDialog from '../components/ConfirmationDialog';
+import { folderUrl, isOnHost, openFolder } from '../utils/hostFolder';
 
 const REFRESH_MS = 3000;
 
@@ -113,6 +114,19 @@ const DownloadsPage = () => {
                         }
                       >
                         Réessayer
+                      </Button>
+                    )}
+                    {isOnHost() && item.file_exists && (
+                      <Button
+                        size="xs"
+                        variant="default"
+                        onClick={() =>
+                          openFolder(
+                            folderUrl('telechargements', item.relative_path)
+                          )
+                        }
+                      >
+                        Ouvrir le dossier
                       </Button>
                     )}
                     <Button
