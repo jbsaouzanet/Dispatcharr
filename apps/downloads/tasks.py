@@ -3,6 +3,7 @@
 import logging
 import os
 import time
+from contextlib import contextmanager
 
 from celery import shared_task
 
@@ -18,8 +19,35 @@ logger = logging.getLogger(__name__)
 
 SLOT_WAIT_SECONDS = 30
 RETRY_SECONDS = 60
-MAX_ATTEMPTS = 3
+MAX_RETRY_SECONDS = 1800
+# Consecutive attempts without progress: about two and a half hours of outage.
+MAX_ATTEMPTS = 10
 WAITING_MESSAGE = "En attente d'une connexion libre"
+# Says which profile slot a download holds, in case the worker dies holding it.
+SLOT_MARKER = "downloads:slot:"
+# These loggers print provider URLs, which carry the account password.
+URL_LOGGERS = (
+    "apps.proxy.vod_proxy.views",
+    "apps.m3u.credentials",
+    "urllib3.connectionpool",
+    "urllib3.poolmanager",
+)
+
+
+def _has_no_url(record) -> bool:
+    return "://" not in record.getMessage()
+
+
+@contextmanager
+def _provider_urls_not_logged():
+    loggers = [logging.getLogger(name) for name in URL_LOGGERS]
+    for item in loggers:
+        item.addFilter(_has_no_url)
+    try:
+        yield
+    finally:
+        for item in loggers:
+            item.removeFilter(_has_no_url)
 
 
 def enqueue(download_id, countdown=0):
@@ -28,11 +56,31 @@ def enqueue(download_id, countdown=0):
 
 def requeue_unfinished() -> int:
     """Redis is flushed at startup, so queued messages must be sent again."""
+    _release_leaked_slots()
     VodDownload.objects.filter(status="downloading").update(status="queued")
     ids = list(VodDownload.objects.filter(status="queued").values_list("id", flat=True))
     for download_id in ids:
         enqueue(download_id)
     return len(ids)
+
+
+def _release_leaked_slots():
+    """Free the slots of a worker that died without releasing them."""
+    redis_client = RedisClient.get_client()
+    if redis_client is None:
+        return
+    for key in list(redis_client.scan_iter(f"{SLOT_MARKER}*")):
+        profile_id = redis_client.get(key)
+        if profile_id is not None:
+            release_profile_slot(int(profile_id), redis_client)
+        redis_client.delete(key)
+
+
+def _size_of(path) -> int:
+    try:
+        return path.stat().st_size
+    except FileNotFoundError:
+        return 0
 
 
 def _update(download_id, **fields) -> bool:
@@ -119,6 +167,7 @@ def _transfer(row, selected):
         last_report = now
         return _update(row.id, bytes_done=done, bytes_total=total)
 
+    size_before = _size_of(part)
     try:
         size = fetch(
             selected["final_stream_url"],
@@ -130,6 +179,9 @@ def _transfer(row, selected):
         if _abandoned(row.id):
             part.unlink(missing_ok=True)
         raise
+    except DownloadError as error:
+        error.progressed = _size_of(part) > size_before
+        raise
     os.replace(part, target)
     if not _update(
         row.id, status="done", bytes_done=size, bytes_total=size, error=""
@@ -139,6 +191,11 @@ def _transfer(row, selected):
 
 @shared_task
 def run_download(download_id):
+    with _provider_urls_not_logged():
+        _run(download_id)
+
+
+def _run(download_id):
     claimed = VodDownload.objects.filter(id=download_id, status="queued").update(
         status="downloading", error=""
     )
@@ -158,6 +215,7 @@ def run_download(download_id):
             redis_client = RedisClient.get_client()
             if reserve_profile_slot(selected["m3u_profile"], redis_client)[0]:
                 reserved_profile_id = selected["m3u_profile"].id
+                redis_client.set(f"{SLOT_MARKER}{row.id}", reserved_profile_id)
 
         if reserved_profile_id is None:
             if selected or _has_source(row):
@@ -175,12 +233,13 @@ def run_download(download_id):
     except DownloadCancelled:
         pass
     except DownloadError as error:
-        attempts = row.attempts + 1
+        attempts = 1 if getattr(error, "progressed", False) else row.attempts + 1
         if error.retryable and attempts < MAX_ATTEMPTS:
             if _update(
                 row.id, status="queued", attempts=attempts, error=error.message
             ):
-                enqueue(row.id, countdown=RETRY_SECONDS)
+                delay = RETRY_SECONDS * 2 ** (attempts - 1)
+                enqueue(row.id, countdown=min(delay, MAX_RETRY_SECONDS))
         else:
             _update(
                 row.id, status="failed", attempts=attempts, error=error.message
@@ -195,3 +254,4 @@ def run_download(download_id):
     finally:
         if reserved_profile_id is not None:
             release_profile_slot(reserved_profile_id, redis_client)
+            redis_client.delete(f"{SLOT_MARKER}{download_id}")

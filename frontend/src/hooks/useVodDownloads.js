@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import API from '../api';
 import useAuthStore from '../store/auth';
 import { USER_LEVELS } from '../constants';
@@ -22,6 +22,9 @@ const labelOf = (item) => {
 const useVodDownloads = (opened) => {
   const isAdmin = useAuthStore((s) => s.user?.user_level >= USER_LEVELS.ADMIN);
   const [labels, setLabels] = useState({});
+  const [pending, setPending] = useState(false);
+  // The ref stops a second click that arrives before the next render.
+  const busy = useRef(false);
 
   const refresh = useCallback(async () => {
     const items = (await API.getDownloads()) || [];
@@ -36,7 +39,7 @@ const useVodDownloads = (opened) => {
     if (opened && isAdmin) refresh();
   }, [opened, isAdmin, refresh]);
 
-  const download = async (contentType, uuids, provider) => {
+  const send = async (contentType, uuids, provider) => {
     const result = await API.createDownloads({
       content_type: contentType,
       content_uuids: uuids,
@@ -52,7 +55,19 @@ const useVodDownloads = (opened) => {
     return true;
   };
 
-  return { isAdmin, labels, download };
+  const download = async (contentType, uuids, provider) => {
+    if (busy.current) return false;
+    busy.current = true;
+    setPending(true);
+    try {
+      return await send(contentType, uuids, provider);
+    } finally {
+      busy.current = false;
+      setPending(false);
+    }
+  };
+
+  return { isAdmin, labels, pending, download };
 };
 
 export default useVodDownloads;

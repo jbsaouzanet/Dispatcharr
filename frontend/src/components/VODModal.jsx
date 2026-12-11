@@ -45,7 +45,7 @@ const Movie = ({
   const env_mode = useSettingsStore((s) => s.environment.env_mode);
 
   const displayVOD = detailedVOD || vod;
-  const { isAdmin, labels, download } = useVodDownloads(true);
+  const { isAdmin, labels, pending, download } = useVodDownloads(true);
 
   const getStreamUrl = () => {
     if (!displayVOD) return null;
@@ -196,6 +196,7 @@ const Movie = ({
             color="teal"
             size="sm"
             disabled={
+              pending ||
               Boolean(labels[vod.uuid]) ||
               (hasMultipleProviders && !selectedProvider)
             }

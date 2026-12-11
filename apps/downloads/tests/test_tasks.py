@@ -1,3 +1,4 @@
+import logging
 import os
 import tempfile
 import uuid
@@ -10,7 +11,7 @@ from django.test import TestCase
 from apps.downloads import tasks
 from apps.downloads.engine import DownloadCancelled, DownloadError
 from apps.downloads.models import VodDownload
-from apps.m3u.connection_pool import profile_connections_key
+from apps.m3u.connection_pool import profile_connections_key, reserve_profile_slot
 from apps.m3u.models import M3UAccount
 from apps.vod.models import M3UMovieRelation, Movie
 from core.utils import RedisClient
@@ -154,13 +155,34 @@ class RunDownloadTests(RootMixin, TestCase):
         self.assertEqual(self.row.status, "cancelled")
         self.assertFalse(self.part.exists())
 
-    def test_retry_limit(self):
-        self.fetch.side_effect = raises(DownloadError("coupure", True))
-        for expected in ("queued", "queued", "failed"):
+    def test_gives_up_after_repeated_failures_without_progress(self):
+        def no_data(url, headers, part_path, on_progress, **kwargs):
+            raise DownloadError("coupure", True)
+
+        self.fetch.side_effect = no_data
+        for _ in range(9):
             self.run_task()
-            self.assertEqual(self.row.status, expected)
-        self.assertEqual(self.enqueue.call_count, 2)
-        self.enqueue.assert_called_with(self.row.id, countdown=60)
+            self.assertEqual(self.row.status, "queued")
+        self.run_task()
+        self.assertEqual(self.row.status, "failed")
+        # The pause grows, so a long outage does not use up every attempt.
+        self.assertEqual(
+            [c.kwargs["countdown"] for c in self.enqueue.call_args_list],
+            [60, 120, 240, 480, 960, 1800, 1800, 1800, 1800],
+        )
+
+    def test_attempts_reset_when_the_file_grew(self):
+        def advances(url, headers, part_path, on_progress, **kwargs):
+            part_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(part_path, "ab") as handle:
+                handle.write(b"more")
+            raise DownloadError("coupure", True)
+
+        self.fetch.side_effect = advances
+        for _ in range(15):
+            self.run_task()
+        self.assertEqual(self.row.status, "queued")
+        self.assertEqual(self.row.attempts, 1)
         self.assertTrue(self.part.exists())
 
     def test_source_change_discards_part(self):
@@ -185,16 +207,37 @@ class RunDownloadTests(RootMixin, TestCase):
         self.select.assert_not_called()
 
 
+def capture_log_messages(test):
+    """Every message that would reach a handler, whatever the logger setup."""
+    messages = []
+    patcher = mock.patch.object(
+        logging.Logger,
+        "callHandlers",
+        lambda logger, record: messages.append(record.getMessage()),
+    )
+    for name in (
+        "apps.proxy.vod_proxy.views",
+        "apps.m3u.credentials",
+        "urllib3.connectionpool",
+    ):
+        logger = logging.getLogger(name)
+        test.addCleanup(logger.setLevel, logger.level)
+        logger.setLevel(logging.DEBUG)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    return messages
+
+
 class RealSelectionTests(RootMixin, TestCase):
     """Uses the VOD proxy's real source selection and Redis slot accounting."""
 
-    def test_downloads_from_provider_and_frees_the_slot(self):
+    def make_movie(self, password="p"):
         account = M3UAccount.objects.create(
             name="xc",
             account_type="XC",
             server_url="http://provider",
             username="u",
-            password="p",
+            password=password,
             max_streams=1,
             is_active=True,
         )
@@ -209,13 +252,21 @@ class RealSelectionTests(RootMixin, TestCase):
         row = VodDownload.objects.create(
             content_type="movie", content_uuid=movie.uuid, title="Dune"
         )
+        return profile, row
+
+    def test_downloads_from_provider_and_frees_the_slot(self):
+        profile, row = self.make_movie()
         redis = RedisClient.get_client()
         key = profile_connections_key(profile.id)
         redis.delete(key)
         seen = {}
 
         def fake_fetch(url, headers, part_path, on_progress, **kwargs):
-            seen.update(url=url, slots=int(redis.get(key) or 0))
+            seen.update(
+                url=url,
+                slots=int(redis.get(key) or 0),
+                marker=redis.get(f"downloads:slot:{row.id}"),
+            )
             return writes()(url, headers, part_path, on_progress)
 
         with mock.patch.object(tasks, "fetch", side_effect=fake_fetch):
@@ -223,8 +274,48 @@ class RealSelectionTests(RootMixin, TestCase):
 
         row.refresh_from_db()
         self.assertEqual(row.status, "done")
-        self.assertEqual(seen, {"url": URL, "slots": 1})
+        self.assertEqual((seen["url"], seen["slots"]), (URL, 1))
+        self.assertEqual(int(seen["marker"]), profile.id)
         self.assertEqual(int(redis.get(key) or 0), 0)
+        self.assertIsNone(redis.get(f"downloads:slot:{row.id}"))
+
+    def test_provider_password_never_reaches_the_logs(self):
+        profile, row = self.make_movie(password="s3cretpw")
+        # A transforming profile makes the credential helper log URLs too.
+        profile.search_pattern = "provider"
+        profile.replace_pattern = "provider"
+        profile.save()
+        RedisClient.get_client().delete(profile_connections_key(profile.id))
+        messages = capture_log_messages(self)
+
+        def fake_fetch(url, headers, part_path, on_progress, **kwargs):
+            logging.getLogger("urllib3.connectionpool").debug(
+                '%s://%s:%s "%s %s %s"', "http", "provider", 80, "GET", url, "200"
+            )
+            return writes()(url, headers, part_path, on_progress)
+
+        with mock.patch.object(tasks, "fetch", side_effect=fake_fetch):
+            tasks.run_download(row.id)
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, "done")
+        self.assertTrue(messages)
+        self.assertEqual([m for m in messages if "s3cretpw" in m], [])
+
+    def test_slot_left_by_a_crashed_worker_is_released_on_restart(self):
+        profile, row = self.make_movie()
+        redis = RedisClient.get_client()
+        key = profile_connections_key(profile.id)
+        redis.delete(key)
+        reserve_profile_slot(profile, redis)
+        redis.set(f"downloads:slot:{row.id}", profile.id)
+        VodDownload.objects.filter(id=row.id).update(status="downloading")
+
+        with mock.patch.object(tasks, "enqueue"):
+            tasks.requeue_unfinished()
+
+        self.assertEqual(int(redis.get(key) or 0), 0)
+        self.assertIsNone(redis.get(f"downloads:slot:{row.id}"))
 
 
 class RequeueTests(TestCase):

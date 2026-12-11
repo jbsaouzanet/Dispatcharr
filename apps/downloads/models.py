@@ -34,6 +34,12 @@ class VodDownload(models.Model):
 
     class Meta:
         ordering = ["created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["content_type", "content_uuid"],
+                name="downloads_one_row_per_content",
+            )
+        ]
 
     def __str__(self):
         return f"{self.title} ({self.status})"

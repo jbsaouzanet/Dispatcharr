@@ -64,18 +64,18 @@ class VodDownloadViewSet(
                 {"error": "Contenu introuvable"}, status=status.HTTP_400_BAD_REQUEST
             )
 
-        existing = {
-            row.content_uuid: row
-            for row in VodDownload.objects.filter(
-                content_type=content_type, content_uuid__in=wanted
-            )
-        }
         to_enqueue = []
         skipped = 0
         with transaction.atomic():
             for content_uuid in wanted:
-                row = existing.get(content_uuid)
-                if row and (
+                title = _title(contents[content_uuid], content_type)
+                # Locked, and unique per content: a double click adds nothing.
+                row, created = VodDownload.objects.select_for_update().get_or_create(
+                    content_type=content_type,
+                    content_uuid=content_uuid,
+                    defaults={"title": title},
+                )
+                if not created and (
                     row.status in ("queued", "downloading")
                     or (
                         row.status == "done"
@@ -84,10 +84,7 @@ class VodDownloadViewSet(
                 ):
                     skipped += 1
                     continue
-                row = row or VodDownload(
-                    content_type=content_type, content_uuid=content_uuid
-                )
-                row.title = _title(contents[content_uuid], content_type)
+                row.title = title
                 row.m3u_account_id = data.get("m3u_account_id")
                 row.stream_id = data.get("stream_id") or ""
                 row.status = "queued"

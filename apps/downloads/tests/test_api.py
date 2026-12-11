@@ -2,6 +2,7 @@ import uuid
 from unittest import mock
 
 from django.contrib.auth import get_user_model
+from django.db import IntegrityError
 from django.test import TestCase
 from rest_framework.test import APIClient
 
@@ -73,6 +74,32 @@ class DownloadApiTests(RootMixin, TestCase):
         self.assertEqual(
             [c.args[0] for c in self.enqueue.call_args_list], [r.id for r in rows]
         )
+
+    def test_same_content_cannot_have_two_rows(self):
+        content_uuid = uuid.uuid4()
+        self.row(content_uuid=content_uuid)
+        with self.assertRaises(IntegrityError):
+            self.row(content_uuid=content_uuid)
+
+    def test_row_created_by_a_concurrent_request_is_not_duplicated(self):
+        target = self.episodes[0]
+
+        def other_request_wins(content, content_type):
+            VodDownload.objects.create(
+                content_type=content_type,
+                content_uuid=content.uuid,
+                title="from the other tab",
+            )
+            return "title"
+
+        with mock.patch(
+            "apps.downloads.api_views._title", side_effect=other_request_wins
+        ):
+            response = self.create([str(target.uuid)])
+
+        self.assertEqual(response.data, {"created": 0, "skipped": 1})
+        self.assertEqual(VodDownload.objects.count(), 1)
+        self.enqueue.assert_not_called()
 
     def test_create_movie_title(self):
         movie = Movie.objects.create(name="Dune", year=2021)

@@ -468,7 +468,7 @@ const SeriesModal = ({ series, opened, onClose }) => {
     });
   };
 
-  const { isAdmin, labels, download } = useVodDownloads(opened);
+  const { isAdmin, labels, pending, download } = useVodDownloads(opened);
   const [selected, setSelected] = useState(() => new Set());
 
   // A selection only makes sense for the series and source it was made on.
@@ -666,7 +666,7 @@ const SeriesModal = ({ series, opened, onClose }) => {
                   <Button
                     size="xs"
                     leftSection={<Download size={14} />}
-                    disabled={selected.size === 0}
+                    disabled={pending || selected.size === 0}
                     onClick={handleDownloadSelected}
                   >
                     Télécharger ({selected.size})
@@ -723,7 +723,11 @@ const SeriesModal = ({ series, opened, onClose }) => {
                               Duration
                             </TableTh>
                             <TableTh style={{ width: '60px' }}>Date</TableTh>
-                            <TableTh style={{ width: '80px' }}>Action</TableTh>
+                            <TableTh
+                              style={{ width: isAdmin ? '110px' : '80px' }}
+                            >
+                              Action
+                            </TableTh>
                           </TableTr>
                         </TableThead>
                         <TableTbody>
@@ -780,7 +784,7 @@ const SeriesModal = ({ series, opened, onClose }) => {
                                   </Text>
                                 </TableTd>
                                 <TableTd>
-                                  <Group spacing="xs">
+                                  <Group spacing="xs" wrap="nowrap">
                                     <ActionIcon
                                       variant="filled"
                                       color="blue"
@@ -813,6 +817,7 @@ const SeriesModal = ({ series, opened, onClose }) => {
                                         color="teal"
                                         size="sm"
                                         aria-label={`Télécharger ${episode.name}`}
+                                        disabled={pending}
                                         onClick={(e) => {
                                           e.stopPropagation();
                                           download(

@@ -1060,6 +1060,27 @@ describe('SeriesModal', () => {
       await waitFor(() => expect(downloadButton(0)).toBeDisabled());
     });
 
+    it('ignores a second click while the request is running', async () => {
+      await renderAdmin();
+      let finish;
+      API.createDownloads.mockReturnValue(
+        new Promise((resolve) => {
+          finish = resolve;
+        })
+      );
+      const single = screen.getByLabelText('Télécharger Second');
+      fireEvent.click(screen.getByLabelText('Sélectionner Second'));
+
+      fireEvent.click(single);
+      fireEvent.click(single);
+      fireEvent.click(downloadButton(1));
+
+      expect(API.createDownloads).toHaveBeenCalledTimes(1);
+      expect(downloadButton(1)).toBeDisabled();
+      finish({ created: 1, skipped: 0 });
+      await waitFor(() => expect(downloadButton(1)).toBeEnabled());
+    });
+
     it('marks queued and downloaded episodes', async () => {
       API.getDownloads.mockResolvedValue([
         { content_uuid: 'episode-uuid-1', status: 'done', file_exists: true },
