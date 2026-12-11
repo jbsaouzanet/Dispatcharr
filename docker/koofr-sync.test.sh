@@ -1,38 +1,72 @@
 #!/bin/bash
-# Test de koofr-sync.sh sur des dossiers temporaires.
+# Test de koofr-sync.sh sur des dossiers temporaires, avec un faux Dispatcharr.
 here="$(cd "$(dirname "$0")" && pwd)"
 t="$(mktemp -d)"
 trap 'rm -rf "$t"' EXIT
-export KOOFR_ROOT="$t/koofr" KOOFR_STATE="$t/state" DOWNLOADS_DIR="$t/dl" RECORDINGS_DIR="$t/rec"
-mkdir -p "$KOOFR_ROOT" "$DOWNLOADS_DIR/Films" "$RECORDINGS_DIR/TV/Match été/.dvr_1_hls"
-old() { printf '%s' "$2" > "$1"; touch -t 202001010000 "$1"; }
-old "$DOWNLOADS_DIR/Films/Film (2024).mp4" film
-old "$DOWNLOADS_DIR/Films/En cours.mp4.part" half
-old "$RECORDINGS_DIR/TV/Match été/match.mkv" match
-old "$RECORDINGS_DIR/TV/Match été/.dvr_1_hls/seg_0.ts" seg
-printf 'writing' > "$RECORDINGS_DIR/TV/Match été/assemblage.mkv"
+export KOOFR_ROOT="$t/koofr" DOWNLOADS_DIR="$t/dl" RECORDINGS_DIR="$t/rec"
+export DISPATCHARR_CMD="$t/dispatcharr" FAKE="$t/fake"
+mkdir -p "$FAKE"
+cat > "$DISPATCHARR_CMD" <<'FAKE_CMD'
+#!/bin/bash
+if [ "$1" = list ]; then
+    [ -e "$FAKE/down" ] && exit 1
+    echo "bruit de démarrage"
+    cat "$FAKE/list"
+    exit 0
+fi
+[ -e "$FAKE/refuse" ] && exit 1
+echo "$*" >> "$FAKE/moved"
+FAKE_CMD
+chmod +x "$DISPATCHARR_CMD"
 out="$KOOFR_ROOT/Dispatcharr"
+film="Films/Film (2024).mp4"
+match="TV/Match été/match.mkv"
 fail=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
-run() { /bin/bash "$here/koofr-sync.sh" >/dev/null; }
+run() { /bin/bash "$here/koofr-sync.sh" >/dev/null 2>&1; }
+put() { mkdir -p "$(dirname "$1")"; printf '%s' "$2" > "$1"; }
+reset() {
+    rm -rf "$KOOFR_ROOT" "$DOWNLOADS_DIR" "$RECORDINGS_DIR" "$FAKE"/*
+    mkdir -p "$KOOFR_ROOT" "$DOWNLOADS_DIR" "$RECORDINGS_DIR"
+    printf 'OFFLOAD\tdownload\t7\t%s\nOFFLOAD\trecording\t3\t%s\n' "$film" "$match" > "$FAKE/list"
+}
 
+reset; put "$DOWNLOADS_DIR/$film" film; put "$RECORDINGS_DIR/$match" match
+put "$DOWNLOADS_DIR/Films/Autre.mp4.part" half
 run
-check "film envoyé" '[ "$(cat "$out/Téléchargements/Films/Film (2024).mp4" 2>/dev/null)" = film ]'
-check "enregistrement envoyé" '[ "$(cat "$out/Enregistrements/TV/Match été/match.mkv" 2>/dev/null)" = match ]'
-check "fichier partiel ignoré" '[ -z "$(find "$out" -name "*.part" 2>/dev/null)" ]'
-check "morceaux temporaires ignorés" '[ -z "$(find "$out" -name "seg_0.ts" 2>/dev/null)" ]'
-check "fichier en cours d'écriture ignoré" '[ ! -e "$out/Enregistrements/TV/Match été/assemblage.mkv" ]'
-check "sources conservées" '[ -f "$DOWNLOADS_DIR/Films/Film (2024).mp4" ]'
+check "film déplacé" '[ "$(cat "$out/Téléchargements/$film" 2>/dev/null)" = film ] && [ ! -e "$DOWNLOADS_DIR/$film" ]'
+check "enregistrement déplacé" '[ "$(cat "$out/Enregistrements/$match" 2>/dev/null)" = match ] && [ ! -e "$RECORDINGS_DIR/$match" ]'
+check "Dispatcharr prévenu" '[ "$(cat "$FAKE/moved")" = "moved download 7
+moved recording 3" ]'
+check "fichier non listé laissé" '[ -f "$DOWNLOADS_DIR/Films/Autre.mp4.part" ]'
+check "dossier vidé retiré" '[ ! -e "$RECORDINGS_DIR/TV" ]'
+check "repères posés" '[ -f "$out/Téléchargements/.dispatcharr" ] && [ -f "$out/Enregistrements/.dispatcharr" ]'
 
-rm "$out/Téléchargements/Films/Film (2024).mp4"
+reset; put "$DOWNLOADS_DIR/$film" film; put "$out/Téléchargements/$film" film
 run
-check "supprimé dans Koofr = pas renvoyé" '[ ! -e "$out/Téléchargements/Films/Film (2024).mp4" ]'
+check "copie identique : original retiré" '[ ! -e "$DOWNLOADS_DIR/$film" ] && [ -f "$out/Téléchargements/$film" ]'
 
-old "$RECORDINGS_DIR/TV/Match été/match.mkv" "match complet"
+reset; put "$DOWNLOADS_DIR/$film" film; put "$out/Téléchargements/$film" autre
 run
-check "fichier modifié renvoyé" '[ "$(cat "$out/Enregistrements/TV/Match été/match.mkv")" = "match complet" ]'
+check "copie différente : rien touché" '[ "$(cat "$DOWNLOADS_DIR/$film")" = film ] && [ "$(cat "$out/Téléchargements/$film")" = autre ] && ! grep -q "download 7" "$FAKE/moved" 2>/dev/null'
 
-rm -rf "$KOOFR_ROOT"
+reset; put "$DOWNLOADS_DIR/$film" film; touch "$FAKE/refuse"
 run
-check "sans dossier Koofr, rien n'est créé" '[ ! -e "$KOOFR_ROOT" ]'
+check "refus de Dispatcharr : fichier remis" '[ -f "$DOWNLOADS_DIR/$film" ] && [ ! -e "$out/Téléchargements/$film" ]'
+
+reset; put "$DOWNLOADS_DIR/$film" film; put "$out/Téléchargements/$film" film; touch "$FAKE/refuse"
+run
+check "refus avec copie : les deux gardés" '[ -f "$DOWNLOADS_DIR/$film" ] && [ -f "$out/Téléchargements/$film" ]'
+
+reset; put "$out/Téléchargements/$film" film
+run
+check "déjà déplacé : Dispatcharr rattrapé" 'grep -q "moved download 7" "$FAKE/moved"'
+
+reset; put "$DOWNLOADS_DIR/$film" film; touch "$FAKE/down"
+run
+check "Dispatcharr arrêté : rien déplacé" '[ -f "$DOWNLOADS_DIR/$film" ] && [ ! -e "$out/Téléchargements/$film" ]'
+
+reset; put "$DOWNLOADS_DIR/$film" film; rm -rf "$KOOFR_ROOT"
+run
+check "sans dossier Koofr, rien n'est créé" '[ ! -e "$KOOFR_ROOT" ] && [ -f "$DOWNLOADS_DIR/$film" ]'
 exit $fail

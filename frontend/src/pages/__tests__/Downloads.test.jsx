@@ -53,7 +53,7 @@ describe('DownloadsPage', () => {
     expect(
       await screen.findByText('Aucun téléchargement')
     ).toBeInTheDocument();
-    expect(screen.getByText(/~\/Movies\/Dispatcharr/)).toBeInTheDocument();
+    expect(screen.getByText(/~\/Koofr\/Dispatcharr/)).toBeInTheDocument();
   });
 
   it('shows the progress percentage', async () => {

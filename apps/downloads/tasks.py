@@ -140,10 +140,16 @@ def _assign_path(row, content_obj, extension) -> str:
         .exclude(relative_path="")
         .values_list("relative_path", flat=True)
     )
+    # Finished files are later moved under "koofr/": their names stay taken.
+    taken |= {path.removeprefix("koofr/") for path in taken}
     while True:
         path = build_relative_path(content_obj, row.content_type, extension, taken)
         target = resolve_inside_root(path)
-        if not target.exists() and not _part_of(target).exists():
+        if not (
+            target.exists()
+            or _part_of(target).exists()
+            or resolve_inside_root(f"koofr/{path}").exists()
+        ):
             return path
         taken.add(path)
 

@@ -70,7 +70,7 @@ const DownloadsPage = () => {
     <Box p="md">
       <Title order={3}>Téléchargements</Title>
       <Text size="sm" c="dimmed" mb="md">
-        Fichiers dans ~/Movies/Dispatcharr — à ouvrir avec VLC
+        Vidéos terminées dans ~/Koofr/Dispatcharr — à ouvrir avec VLC
       </Text>
 
       {items && items.length === 0 && <Text>Aucun téléchargement</Text>}

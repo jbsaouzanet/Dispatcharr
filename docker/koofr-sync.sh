@@ -1,38 +1,68 @@
 #!/bin/bash
-# Copie les vidéos terminées de Dispatcharr dans le dossier synchronisé par Koofr.
-# Ne supprime jamais rien. Un fichier retiré de Koofr n'est pas renvoyé.
+# Déplace les vidéos terminées de Dispatcharr dans le dossier synchronisé par
+# Koofr, pour qu'il n'en reste qu'un exemplaire sur le Mac, puis indique à
+# Dispatcharr où les lire. Dispatcharr décide ce qui est terminé.
+PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
 koofr="${KOOFR_ROOT:-$HOME/Koofr}"
-state="${KOOFR_STATE:-$HOME/Library/Application Support/Dispatcharr-Koofr}"
 downloads="${DOWNLOADS_DIR:-$HOME/Movies/Dispatcharr}"
 recordings="${RECORDINGS_DIR:-$HOME/Movies/Dispatcharr-enregistrements}"
 
-[ -d "$koofr" ] || exit 0
-mkdir -p "$state" || exit 1
-sent="$state/envoyes.txt"
-touch "$sent"
-
-send() { # dossier source, nom du dossier dans Koofr
-    [ -d "$1" ] || return 0
-    # Fichiers cachés et dossiers .dvr_* exclus ; un fichier modifié depuis
-    # moins de 5 minutes est peut-être encore en cours d'écriture.
-    find "$1" -name '.*' -prune -o -type f ! -name '*.part' -mmin +5 -print0 |
-        while IFS= read -r -d '' source; do
-            relative="${source#"$1"/}"
-            key="$2/$relative|$(stat -f '%z|%m' "$source")"
-            grep -qxF -- "$key" "$sent" && continue
-            target="$koofr/Dispatcharr/$2/$relative"
-            temp="$(dirname "$target")/.envoi-en-cours"
-            mkdir -p "$(dirname "$target")" || continue
-            # -c : clone APFS, sans occuper la place une seconde fois.
-            if cp -c "$source" "$temp" && mv -f "$temp" "$target"; then
-                printf '%s\n' "$key" >> "$sent"
-                echo "$(date '+%F %T') envoyé : $2/$relative"
-            else
-                rm -f "$temp"
-                echo "$(date '+%F %T') échec : $2/$relative" >&2
-            fi
-        done
+dispatcharr() {
+    if [ -n "$DISPATCHARR_CMD" ]; then
+        "$DISPATCHARR_CMD" "$@" </dev/null
+    else
+        docker exec -w /app dispatcharr python manage.py koofr_offload "$@" </dev/null
+    fi
 }
 
-send "$downloads" "Téléchargements"
-send "$recordings" "Enregistrements"
+say() { echo "$(date '+%F %T') $*"; }
+
+[ -d "$koofr" ] || exit 0
+for area in Téléchargements Enregistrements; do
+    mkdir -p "$koofr/Dispatcharr/$area" || exit 1
+    [ -e "$koofr/Dispatcharr/$area/.dispatcharr" ] || touch "$koofr/Dispatcharr/$area/.dispatcharr"
+done
+
+# Dispatcharr arrêté : ne rien déplacer.
+list="$(dispatcharr list 2>/dev/null)" || exit 0
+
+tidy() { # retire les dossiers vides entre un fichier parti et sa racine
+    local dir
+    dir="$(dirname "$1")"
+    while [ "$dir" != "$2" ] && rmdir "$dir" 2>/dev/null; do
+        dir="$(dirname "$dir")"
+    done
+}
+
+printf '%s\n' "$list" | while IFS=$'\t' read -r tag kind id relative; do
+    [ "$tag" = OFFLOAD ] || continue
+    case "/$relative/" in */../*) continue ;; esac
+    case "$kind" in
+        download) base="$downloads" area="Téléchargements" ;;
+        recording) base="$recordings" area="Enregistrements" ;;
+        *) continue ;;
+    esac
+    source="$base/$relative"
+    target="$koofr/Dispatcharr/$area/$relative"
+
+    if [ -f "$source" ] && [ -f "$target" ]; then
+        # Déjà présent dans Koofr : l'original n'est retiré que s'il est identique.
+        if ! cmp -s "$source" "$target"; then
+            say "différent dans Koofr, laissé en place : $area/$relative"
+        elif dispatcharr moved "$kind" "$id"; then
+            rm -f "$source" && tidy "$source" "$base"
+            say "doublon retiré : $area/$relative"
+        fi
+    elif [ -f "$source" ]; then
+        mkdir -p "$(dirname "$target")" && mv -n "$source" "$target" || continue
+        if dispatcharr moved "$kind" "$id"; then
+            tidy "$source" "$base"
+            say "déplacé : $area/$relative"
+        else
+            mv -n "$target" "$source"
+            say "échec, remis en place : $area/$relative"
+        fi
+    elif [ -f "$target" ]; then
+        dispatcharr moved "$kind" "$id" && say "emplacement noté : $area/$relative"
+    fi
+done

@@ -7,3 +7,6 @@ services:
     volumes:
       - ${HOME}/Movies/Dispatcharr:/data/downloads
       - ${HOME}/Movies/Dispatcharr-enregistrements:/data/recordings
+      # Vidéos terminées, déplacées là par docker/koofr-sync.sh.
+      - ${HOME}/Koofr/Dispatcharr/Téléchargements:/data/downloads/koofr
+      - ${HOME}/Koofr/Dispatcharr/Enregistrements:/data/recordings/koofr
