@@ -5,12 +5,23 @@ import useVODStore from '../../store/useVODStore';
 import useVideoStore from '../../store/useVideoStore';
 import useSettingsStore from '../../store/settings';
 import { copyToClipboard } from '../../utils';
+import API from '../../api';
 
 // Mock stores
+const authState = vi.hoisted(() => ({ user: null, accessToken: null }));
 vi.mock('../../store/auth', () => ({
-  default: {
-    getState: () => ({ accessToken: null }),
-  },
+  default: Object.assign(
+    vi.fn((selector) => selector(authState)),
+    { getState: () => authState }
+  ),
+}));
+
+vi.mock('../../api', () => ({
+  default: { getDownloads: vi.fn(), createDownloads: vi.fn() },
+}));
+
+vi.mock('../../utils/notificationUtils', () => ({
+  showNotification: vi.fn(),
 }));
 
 vi.mock('../../store/useVODStore', () => ({
@@ -35,6 +46,7 @@ vi.mock('lucide-react', () => ({
   ListOrdered: () => <div data-testid="icon-list-ordered" />,
   Play: () => <div data-testid="play-icon" />,
   Copy: () => <div data-testid="copy-icon" />,
+  Download: () => <div data-testid="download-icon" />,
 }));
 
 // Mock Mantine components
@@ -188,6 +200,15 @@ vi.mock('@mantine/core', async () => {
       </td>
     ),
     Divider: (props) => <hr data-testid="divider" {...props} />,
+    Checkbox: ({ checked, onChange, indeterminate, ...props }) => (
+      <input
+        type="checkbox"
+        checked={checked}
+        onChange={onChange}
+        data-indeterminate={indeterminate ? 'true' : 'false'}
+        {...props}
+      />
+    ),
   };
 });
 
@@ -250,6 +271,9 @@ describe('SeriesModal', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    authState.user = null;
+    API.getDownloads.mockResolvedValue([]);
+    API.createDownloads.mockResolvedValue({ created: 1, skipped: 0 });
 
     mockVODStore = {
       fetchSeriesInfo: vi.fn().mockResolvedValue(mockDetailedSeries),
@@ -999,6 +1023,108 @@ describe('SeriesModal', () => {
       waitFor(() => {
         expect(screen.getByText(/2m 5s/)).toBeInTheDocument();
       });
+    });
+  });
+
+  describe('Offline downloads', () => {
+    const episodes = [
+      { ...mockEpisode },
+      {
+        ...mockEpisode,
+        id: 2,
+        uuid: 'episode-uuid-2',
+        episode_number: 2,
+        name: 'Second',
+      },
+      {
+        ...mockEpisode,
+        id: 3,
+        uuid: 'episode-uuid-3',
+        season_number: 2,
+        name: 'Season two',
+      },
+    ];
+
+    const renderAdmin = async () => {
+      authState.user = { user_level: 10 };
+      mockVODStore.fetchSeriesInfo.mockResolvedValue({
+        ...mockDetailedSeries,
+        episodesList: episodes,
+      });
+      render(
+        <SeriesModal series={mockSeries} opened={true} onClose={vi.fn()} />
+      );
+      await screen.findByText('Season two');
+    };
+
+    const downloadButton = (count) =>
+      screen.getByRole('button', { name: `Télécharger (${count})` });
+
+    const sentUuids = () => API.createDownloads.mock.calls[0][0].content_uuids;
+
+    it('selects the displayed season with the header checkbox', async () => {
+      await renderAdmin();
+      expect(downloadButton(0)).toBeDisabled();
+
+      fireEvent.click(screen.getByLabelText('Sélectionner la saison 1'));
+      fireEvent.click(downloadButton(2));
+
+      await waitFor(() => expect(API.createDownloads).toHaveBeenCalled());
+      expect(sentUuids()).toEqual(['episode-uuid-1', 'episode-uuid-2']);
+    });
+
+    it('keeps the selection across seasons', async () => {
+      await renderAdmin();
+
+      fireEvent.click(screen.getByLabelText('Sélectionner Second'));
+      fireEvent.click(screen.getByText('Season 2'));
+      fireEvent.click(screen.getByLabelText('Sélectionner Season two'));
+      fireEvent.click(downloadButton(2));
+
+      await waitFor(() => expect(API.createDownloads).toHaveBeenCalled());
+      expect(sentUuids()).toEqual(['episode-uuid-2', 'episode-uuid-3']);
+    });
+
+    it('selects the whole series and sends the chosen source', async () => {
+      await renderAdmin();
+
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Tout sélectionner (série)' })
+      );
+      fireEvent.click(downloadButton(3));
+
+      await waitFor(() =>
+        expect(API.createDownloads).toHaveBeenCalledWith({
+          content_type: 'episode',
+          content_uuids: ['episode-uuid-1', 'episode-uuid-2', 'episode-uuid-3'],
+          stream_id: 100,
+        })
+      );
+      await waitFor(() => expect(downloadButton(0)).toBeDisabled());
+    });
+
+    it('marks queued and downloaded episodes', async () => {
+      API.getDownloads.mockResolvedValue([
+        { content_uuid: 'episode-uuid-1', status: 'done', file_exists: true },
+        { content_uuid: 'episode-uuid-2', status: 'queued' },
+        { content_uuid: 'episode-uuid-3', status: 'done', file_exists: false },
+      ]);
+      await renderAdmin();
+
+      expect(await screen.findByText('Téléchargé')).toBeInTheDocument();
+      expect(screen.getAllByText('Téléchargé')).toHaveLength(1);
+      expect(screen.getByText('En file')).toBeInTheDocument();
+    });
+
+    it('shows nothing to non-administrators', async () => {
+      render(
+        <SeriesModal series={mockSeries} opened={true} onClose={vi.fn()} />
+      );
+      await screen.findByText('Pilot');
+
+      expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
+      expect(screen.queryByText(/Télécharger/)).not.toBeInTheDocument();
+      expect(API.getDownloads).not.toHaveBeenCalled();
     });
   });
 });

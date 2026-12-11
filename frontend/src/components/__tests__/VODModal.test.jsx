@@ -4,11 +4,28 @@ import VODModal from '../VODModal';
 import useVODStore from '../../store/useVODStore';
 import useVideoStore from '../../store/useVideoStore';
 import useSettingsStore from '../../store/settings';
+import API from '../../api';
 
 // Mock stores
 vi.mock('../../store/useVODStore');
 vi.mock('../../store/useVideoStore');
 vi.mock('../../store/settings');
+
+vi.mock('../../api', () => ({
+  default: { getDownloads: vi.fn(), createDownloads: vi.fn() },
+}));
+
+vi.mock('../../utils/notificationUtils', () => ({
+  showNotification: vi.fn(),
+}));
+
+const authState = vi.hoisted(() => ({ user: null, accessToken: null }));
+vi.mock('../../store/auth', () => ({
+  default: Object.assign(
+    vi.fn((selector) => selector(authState)),
+    { getState: () => authState }
+  ),
+}));
 
 // Mock utils
 vi.mock('../../utils', () => ({
@@ -85,6 +102,7 @@ vi.mock('lucide-react', async (importOriginal) => {
     ...actual,
     Play: () => <span>Play Icon</span>,
     Copy: () => <span>Copy Icon</span>,
+    Download: () => <span>Download Icon</span>,
   };
 });
 
@@ -127,6 +145,9 @@ describe('VODModal', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    authState.user = null;
+    API.getDownloads.mockResolvedValue([]);
+    API.createDownloads.mockResolvedValue({ created: 1, skipped: 0 });
 
     useVideoStore.mockImplementation((selector) => {
       const state = { showVideo: mockShowVideo };
@@ -465,6 +486,33 @@ describe('VODModal', () => {
           'Test Movie'
         );
       });
+    });
+  });
+
+  describe('Offline download', () => {
+    it('queues the movie with the selected source', async () => {
+      authState.user = { user_level: 10 };
+      render(<VODModal vod={mockVOD} opened={true} onClose={mockOnClose} />);
+
+      await waitFor(() => expect(mockFetchMovieProviders).toHaveBeenCalled());
+      fireEvent.click(
+        await screen.findByRole('button', { name: /Télécharger$/ })
+      );
+
+      await waitFor(() =>
+        expect(API.createDownloads).toHaveBeenCalledWith(
+          expect.objectContaining({
+            content_type: 'movie',
+            content_uuids: ['test-uuid'],
+          })
+        )
+      );
+    });
+
+    it('is hidden from non-administrators', () => {
+      render(<VODModal vod={mockVOD} opened={true} onClose={mockOnClose} />);
+
+      expect(screen.queryByText(/Télécharger/)).not.toBeInTheDocument();
     });
   });
 });

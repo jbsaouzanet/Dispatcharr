@@ -3969,6 +3969,49 @@ export default class API {
     }
   }
 
+  static async getDownloads() {
+    try {
+      return await request(`${host}/api/downloads/`);
+    } catch (e) {
+      errorNotification('Failed to retrieve downloads', e);
+    }
+  }
+
+  static async createDownloads(values) {
+    try {
+      return await request(`${host}/api/downloads/`, {
+        method: 'POST',
+        body: values,
+      });
+    } catch (e) {
+      errorNotification('Failed to queue downloads', e);
+    }
+  }
+
+  static async cancelDownload(id) {
+    try {
+      await request(`${host}/api/downloads/${id}/cancel/`, { method: 'POST' });
+    } catch (e) {
+      errorNotification('Failed to cancel download', e);
+    }
+  }
+
+  static async retryDownload(id) {
+    try {
+      await request(`${host}/api/downloads/${id}/retry/`, { method: 'POST' });
+    } catch (e) {
+      errorNotification('Failed to retry download', e);
+    }
+  }
+
+  static async deleteDownload(id) {
+    try {
+      await request(`${host}/api/downloads/${id}/`, { method: 'DELETE' });
+    } catch (e) {
+      errorNotification('Failed to delete download', e);
+    }
+  }
+
   static async getVODCategories() {
     try {
       const response = await request(`${host}/api/vod/categories/`);

@@ -13,7 +13,8 @@ import {
   Stack,
   Modal,
 } from '@mantine/core';
-import { Play, Copy } from 'lucide-react';
+import { Play, Copy, Download } from 'lucide-react';
+import useVodDownloads from '../hooks/useVodDownloads';
 import { copyToClipboard } from '../utils';
 import useVODStore from '../store/useVODStore';
 import useVideoStore from '../store/useVideoStore';
@@ -44,6 +45,7 @@ const Movie = ({
   const env_mode = useSettingsStore((s) => s.environment.env_mode);
 
   const displayVOD = detailedVOD || vod;
+  const { isAdmin, labels, download } = useVodDownloads(true);
 
   const getStreamUrl = () => {
     if (!displayVOD) return null;
@@ -187,6 +189,22 @@ const Movie = ({
         >
           Copy Link
         </Button>
+        {isAdmin && (
+          <Button
+            leftSection={<Download size={16} />}
+            variant="outline"
+            color="teal"
+            size="sm"
+            disabled={
+              Boolean(labels[vod.uuid]) ||
+              (hasMultipleProviders && !selectedProvider)
+            }
+            onClick={() => download('movie', [vod.uuid], selectedProvider)}
+            style={{ alignSelf: 'flex-start' }}
+          >
+            {labels[vod.uuid] || 'Télécharger'}
+          </Button>
+        )}
       </Group>
     </Stack>
   );
