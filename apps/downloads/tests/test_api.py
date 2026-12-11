@@ -2,20 +2,27 @@ import uuid
 from unittest import mock
 
 from django.contrib.auth import get_user_model
-from django.db import IntegrityError
+from django.db import IntegrityError, connection
 from django.test import TestCase
+from django.test.utils import CaptureQueriesContext
 from rest_framework.test import APIClient
 
 from apps.downloads.models import VodDownload
 from apps.downloads.tests.test_tasks import RootMixin
 from apps.m3u.models import M3UAccount
-from apps.vod.models import Episode, M3UMovieRelation, Movie, Series
+from apps.vod.models import (
+    Episode,
+    M3UMovieRelation,
+    Movie,
+    Series,
+    VODLogo,
+)
 
 User = get_user_model()
 BASE = "/api/downloads/"
 
 
-class DownloadApiTests(RootMixin, TestCase):
+class ApiSetup(RootMixin):
     def setUp(self):
         super().setUp()
         admin = User.objects.create_user(username="boss", password="x", user_level=10)
@@ -49,6 +56,7 @@ class DownloadApiTests(RootMixin, TestCase):
         }
         return VodDownload.objects.create(**{**defaults, **fields})
 
+class DownloadApiTests(ApiSetup, TestCase):
     def test_non_admin_forbidden(self):
         user = User.objects.create_user(username="kid", password="x", user_level=1)
         client = APIClient()
@@ -209,3 +217,54 @@ class DownloadApiTests(RootMixin, TestCase):
         self.assertFalse(item["file_exists"])
         self.assertNotIn("source_key", item)
         self.assertNotIn("http", response.content.decode())
+
+
+class ListMediaTests(ApiSetup, TestCase):
+    def listed(self):
+        return {r["title"]: r["media"] for r in self.client.get(BASE).json()}
+
+    def test_episode_carries_its_series_and_season(self):
+        series = self.episodes[0].series
+        series.logo = VODLogo.objects.create(name="p", url="http://img/p.jpg")
+        series.year, series.rating, series.genre = 2018, "8", "Drama"
+        series.description = "Family"
+        series.save()
+        self.row(content_type="episode", content_uuid=self.episodes[0].uuid, title="a")
+
+        media = self.listed()["a"]
+
+        self.assertEqual(media["uuid"], str(series.uuid))
+        self.assertEqual(
+            [media[k] for k in ("name", "year", "rating", "genre", "description")],
+            ["Lost", 2018, "8", "Drama", "Family"],
+        )
+        self.assertEqual(
+            [media[k] for k in ("season", "episode", "episode_name")], [2, 1, "Ep 1"]
+        )
+        self.assertEqual(media["logo"]["url"], "http://img/p.jpg")
+        self.assertIn("/api/vod/vodlogos/", media["logo"]["cache_url"])
+
+    def test_movie_carries_its_own_details(self):
+        movie = Movie.objects.create(name="Dune", year=2021)
+        self.row(content_uuid=movie.uuid, title="m")
+
+        media = self.listed()["m"]
+
+        self.assertEqual((media["name"], media["year"]), ("Dune", 2021))
+        self.assertIsNone(media["logo"])
+        self.assertIsNone(media["season"])
+
+    def test_content_gone_from_the_catalog_has_no_details(self):
+        self.row(title="gone")
+        self.assertIsNone(self.listed()["gone"])
+
+    def test_queries_do_not_grow_with_the_number_of_rows(self):
+        def count():
+            with CaptureQueriesContext(connection) as queries:
+                self.client.get(BASE)
+            return len(queries)
+
+        self.row(content_type="episode", content_uuid=self.episodes[0].uuid)
+        one = count()
+        self.row(content_type="episode", content_uuid=self.episodes[1].uuid)
+        self.assertEqual(count(), one)

@@ -9,6 +9,7 @@ from apps.downloads.paths import resolve_inside_root
 from apps.downloads.serializers import (
     CreateDownloadsSerializer,
     VodDownloadSerializer,
+    catalog_details,
 )
 from apps.downloads.tasks import enqueue
 from apps.vod.models import Episode, M3UEpisodeRelation, M3UMovieRelation, Movie
@@ -79,7 +80,10 @@ class VodDownloadViewSet(
 
     def list(self, request, *args, **kwargs):
         _relink_refreshed_content()
-        return super().list(request, *args, **kwargs)
+        rows = list(self.get_queryset())
+        context = self.get_serializer_context()
+        context["media"] = catalog_details(rows, request)
+        return Response(VodDownloadSerializer(rows, many=True, context=context).data)
 
     def create(self, request):
         payload = CreateDownloadsSerializer(data=request.data)

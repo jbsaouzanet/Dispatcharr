@@ -5,6 +5,7 @@ import {
   fireEvent,
   waitFor,
   act,
+  within,
 } from '@testing-library/react';
 import { MantineProvider } from '@mantine/core';
 import DownloadsPage from '../Downloads';
@@ -56,9 +57,7 @@ describe('DownloadsPage', () => {
   it('shows an empty state and where files go', async () => {
     renderPage();
 
-    expect(
-      await screen.findByText('Aucun téléchargement')
-    ).toBeInTheDocument();
+    expect(await screen.findByText('Aucun téléchargement')).toBeInTheDocument();
     expect(screen.getByText(/~\/Koofr\/Dispatcharr/)).toBeInTheDocument();
   });
 
@@ -145,5 +144,102 @@ describe('DownloadsPage', () => {
     unmount();
     await vi.advanceTimersByTimeAsync(9000);
     expect(API.getDownloads).toHaveBeenCalledTimes(2);
+  });
+
+  const media = (fields) => ({
+    uuid: 'series-1',
+    name: 'Succession',
+    year: 2018,
+    rating: '8',
+    genre: 'Drama',
+    description: 'A family business',
+    logo: { url: 'http://img/p.jpg' },
+    season: 2,
+    episode: 8,
+    episode_name: 'Dundee',
+    ...fields,
+  });
+
+  const episode = (id, fields, mediaFields) =>
+    item({
+      id,
+      content_type: 'episode',
+      title: `Succession ${id}`,
+      status: 'done',
+      file_exists: true,
+      relative_path: `koofr/Séries/Succession/Saison 0${id}/e${id}.mkv`,
+      media: media(mediaFields),
+      ...fields,
+    });
+
+  const series = [
+    episode(2, {}, { season: 2, episode: 8, episode_name: 'Dundee' }),
+    episode(3, {}, { season: 3, episode: 1, episode_name: 'Secession' }),
+    episode(
+      4,
+      { status: 'failed', file_exists: false, error: 'Coupure' },
+      { season: 3, episode: 2, episode_name: 'Union' }
+    ),
+  ];
+
+  const openSeries = async () => {
+    API.getDownloads.mockResolvedValue(series);
+    renderPage();
+    fireEvent.click(await screen.findByText('Succession'));
+    return screen.findByRole('dialog');
+  };
+
+  it('shows one card for all the episodes of a series', async () => {
+    API.getDownloads.mockResolvedValue(series);
+    renderPage();
+
+    expect(await screen.findAllByText('Succession')).toHaveLength(1);
+    expect(screen.getByAltText('Succession')).toHaveAttribute(
+      'src',
+      'http://img/p.jpg'
+    );
+    expect(screen.getByText('Series')).toBeInTheDocument();
+    expect(screen.getByText('2018')).toBeInTheDocument();
+    expect(screen.getByText('2 épisodes · 1 en échec')).toBeInTheDocument();
+  });
+
+  it('lists the seasons one under the other with their folder', async () => {
+    const dialog = await openSeries();
+
+    expect(within(dialog).getByText('A family business')).toBeInTheDocument();
+    expect(
+      within(dialog)
+        .getAllByText(/^Saison \d$/)
+        .map((node) => node.textContent)
+    ).toEqual(['Saison 2', 'Saison 3']);
+    fireEvent.click(
+      within(dialog).getByRole('button', {
+        name: 'Ouvrir le dossier de la saison 3',
+      })
+    );
+    expect(openFolder).toHaveBeenCalledWith(
+      'dispatcharr-dossier://ouvrir/telechargements/koofr/S%C3%A9ries/Succession/Saison%2003/e3.mkv'
+    );
+  });
+
+  it('unfolds a season to act on its episodes', async () => {
+    const dialog = await openSeries();
+    expect(within(dialog).queryByText(/Union/)).not.toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByText('Saison 3'));
+
+    expect(within(dialog).getByText('E02 · Union')).toBeInTheDocument();
+    expect(within(dialog).getByText('Échec : Coupure')).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Réessayer' }));
+    await waitFor(() => expect(API.retryDownload).toHaveBeenCalledWith(4));
+  });
+
+  it('keeps one card when the series left the catalog', async () => {
+    API.getDownloads.mockResolvedValue(
+      series.map((entry) => ({ ...entry, media: null }))
+    );
+    renderPage();
+
+    expect(await screen.findAllByText('Succession')).toHaveLength(1);
   });
 });
