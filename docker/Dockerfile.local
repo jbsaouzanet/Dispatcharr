@@ -1,0 +1,19 @@
+# Image locale légère : l'image officielle plus les fichiers du téléchargement
+# hors ligne. Compiler d'abord l'interface :  (cd frontend && npm run build)
+# puis :  docker build -f docker/Dockerfile.local -t dispatcharr-local:latest .
+#
+# BASE doit être la version sur laquelle la branche est basée, car des fichiers
+# entiers sont remplacés. Après une mise à jour amont, changer BASE et vérifier
+# que la liste ci-dessous couvre toujours tous les fichiers modifiés
+# (git diff --stat <tag> -- apps core dispatcharr docker).
+ARG BASE=ghcr.io/dispatcharr/dispatcharr:0.34.1
+FROM ${BASE}
+
+COPY apps/downloads /app/apps/downloads
+COPY apps/api/urls.py /app/apps/api/urls.py
+COPY dispatcharr/settings.py dispatcharr/celery.py /app/dispatcharr/
+COPY docker/uwsgi.ini /app/docker/uwsgi.ini
+COPY docker/init/03-init-dispatcharr.sh /app/docker/init/03-init-dispatcharr.sh
+
+RUN rm -rf /app/frontend/dist
+COPY frontend/dist /app/frontend/dist
