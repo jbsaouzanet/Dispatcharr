@@ -15,6 +15,7 @@ import Stats from './pages/Stats';
 import LogFilesPage from './pages/LogFiles';
 import LogFileViewPage from './pages/LogFileView';
 import DVR from './pages/DVR';
+import DownloadsPage from './pages/Downloads';
 import Settings from './pages/Settings';
 import PluginsPage from './pages/Plugins';
 import PluginBrowsePage from './pages/PluginBrowse';
@@ -200,6 +201,10 @@ const App = () => {
                             <Route path="/settings" element={<Settings />} />
                             <Route path="/logos" element={<LogosPage />} />
                             <Route path="/vods" element={<VODsPage />} />
+                            <Route
+                              path="/downloads"
+                              element={<DownloadsPage />}
+                            />
                           </>
                         ) : (
                           <Route path="/login" element={<Login />} />
