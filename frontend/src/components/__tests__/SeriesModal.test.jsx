@@ -983,49 +983,6 @@ describe('SeriesModal', () => {
     });
   });
 
-  describe('Helper Functions', () => {
-    it('should format duration with hours and minutes', () => {
-      const duration = 7265; // 2h 1m 5s
-      // This tests the formatDuration function indirectly through episode display
-      const episode = {
-        ...mockEpisode,
-        info: { ...mockEpisode.info, duration },
-      };
-      mockVODStore.fetchSeriesInfo.mockResolvedValue({
-        ...mockDetailedSeries,
-        episodesList: [episode],
-      });
-
-      render(
-        <SeriesModal series={mockSeries} opened={true} onClose={vi.fn()} />
-      );
-
-      waitFor(() => {
-        expect(screen.getByText(/2h 1m/)).toBeInTheDocument();
-      });
-    });
-
-    it('should format duration with minutes and seconds when under an hour', () => {
-      const duration = 125; // 2m 5s
-      const episode = {
-        ...mockEpisode,
-        info: { ...mockEpisode.info, duration },
-      };
-      mockVODStore.fetchSeriesInfo.mockResolvedValue({
-        ...mockDetailedSeries,
-        episodesList: [episode],
-      });
-
-      render(
-        <SeriesModal series={mockSeries} opened={true} onClose={vi.fn()} />
-      );
-
-      waitFor(() => {
-        expect(screen.getByText(/2m 5s/)).toBeInTheDocument();
-      });
-    });
-  });
-
   describe('Offline downloads', () => {
     const episodes = [
       { ...mockEpisode },
@@ -1125,6 +1082,49 @@ describe('SeriesModal', () => {
       expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
       expect(screen.queryByText(/Télécharger/)).not.toBeInTheDocument();
       expect(API.getDownloads).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Helper Functions', () => {
+    it('should format duration with hours and minutes', () => {
+      const duration = 7265; // 2h 1m 5s
+      // This tests the formatDuration function indirectly through episode display
+      const episode = {
+        ...mockEpisode,
+        info: { ...mockEpisode.info, duration },
+      };
+      mockVODStore.fetchSeriesInfo.mockResolvedValue({
+        ...mockDetailedSeries,
+        episodesList: [episode],
+      });
+
+      render(
+        <SeriesModal series={mockSeries} opened={true} onClose={vi.fn()} />
+      );
+
+      waitFor(() => {
+        expect(screen.getByText(/2h 1m/)).toBeInTheDocument();
+      });
+    });
+
+    it('should format duration with minutes and seconds when under an hour', () => {
+      const duration = 125; // 2m 5s
+      const episode = {
+        ...mockEpisode,
+        info: { ...mockEpisode.info, duration },
+      };
+      mockVODStore.fetchSeriesInfo.mockResolvedValue({
+        ...mockDetailedSeries,
+        episodesList: [episode],
+      });
+
+      render(
+        <SeriesModal series={mockSeries} opened={true} onClose={vi.fn()} />
+      );
+
+      waitFor(() => {
+        expect(screen.getByText(/2m 5s/)).toBeInTheDocument();
+      });
     });
   });
 });
