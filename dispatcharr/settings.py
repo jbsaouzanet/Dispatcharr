@@ -158,6 +158,7 @@ INSTALLED_APPS = [
     "django_celery_beat",
     "apps.plugins",
     "apps.timeshift.apps.TimeshiftConfig",
+    "apps.downloads.apps.DownloadsConfig",
 ]
 
 # EPG Processing optimization settings

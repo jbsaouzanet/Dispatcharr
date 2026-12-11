@@ -22,6 +22,7 @@ DATA_DIRS=(
     "/data/cache/logos"
     "/data/cache/sd_posters"
     "/data/recordings"
+    "/data/downloads"
     "/data/uploads/m3us"
     "/data/uploads/epgs"
     "/data/m3us"
