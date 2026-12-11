@@ -44,6 +44,13 @@ class FetchTests(SimpleTestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.part = Path(tmp.name) / "a" / "film.mkv.part"
+        # The tests must not depend on how full the machine running them is.
+        disk = mock.patch(
+            "apps.downloads.engine.shutil.disk_usage",
+            return_value=Usage(10 * 1024**3, 0, 10 * 1024**3),
+        )
+        disk.start()
+        self.addCleanup(disk.stop)
 
     def run_fetch(self, session, on_progress=lambda done, total: True):
         return fetch(URL, {"User-Agent": "t"}, self.part, on_progress, session=session)
