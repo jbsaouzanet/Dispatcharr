@@ -6,3 +6,4 @@ services:
     pull_policy: never
     volumes:
       - ${HOME}/Movies/Dispatcharr:/data/downloads
+      - ${HOME}/Movies/Dispatcharr-enregistrements:/data/recordings
