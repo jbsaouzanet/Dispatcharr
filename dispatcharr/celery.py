@@ -91,6 +91,7 @@ app.conf.update(
 # Route long-running DVR recordings to a dedicated `dvr` queue consumed by a thread-pool worker.
 app.conf.task_routes = {
     'apps.channels.tasks.run_recording': {'queue': 'dvr'},
+    'apps.downloads.tasks.run_download': {'queue': 'downloads'},
 }
 
 

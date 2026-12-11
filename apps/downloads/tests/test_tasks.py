@@ -1,0 +1,255 @@
+import os
+import tempfile
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from django.test import TestCase
+
+from apps.downloads import tasks
+from apps.downloads.engine import DownloadCancelled, DownloadError
+from apps.downloads.models import VodDownload
+from apps.m3u.connection_pool import profile_connections_key
+from apps.m3u.models import M3UAccount
+from apps.vod.models import M3UMovieRelation, Movie
+from core.utils import RedisClient
+
+URL = "http://provider/movie/u/p/42.mkv"
+
+
+class RootMixin:
+    def setUp(self):
+        super().setUp()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        env = mock.patch.dict(
+            os.environ, {"DISPATCHARR_DOWNLOADS_DIR": str(self.root)}
+        )
+        env.start()
+        self.addCleanup(env.stop)
+
+
+def writes(data=b"video"):
+    def fake_fetch(url, headers, part_path, on_progress, **kwargs):
+        part_path.parent.mkdir(parents=True, exist_ok=True)
+        part_path.write_bytes(data)
+        on_progress(len(data), len(data))
+        return len(data)
+
+    return fake_fetch
+
+
+def raises(error):
+    def fake_fetch(url, headers, part_path, on_progress, **kwargs):
+        part_path.parent.mkdir(parents=True, exist_ok=True)
+        part_path.write_bytes(b"half")
+        raise error
+
+    return fake_fetch
+
+
+class RunDownloadTests(RootMixin, TestCase):
+    def setUp(self):
+        super().setUp()
+        relation = SimpleNamespace(
+            stream_id="42",
+            container_extension="mkv",
+            get_stream_url=lambda profile: URL,
+        )
+        content = SimpleNamespace(
+            name="Dune",
+            year=2021,
+            m3u_relations=mock.Mock(filter=mock.Mock(return_value=[relation])),
+        )
+        self.profile = SimpleNamespace(id=7)
+        self.selected = {
+            "content_obj": content,
+            "m3u_account": SimpleNamespace(
+                id=3, get_user_agent_string=lambda: "agent"
+            ),
+            "m3u_profile": self.profile,
+            "final_stream_url": URL,
+        }
+        self.select = self.patch("_select_vod_stream", return_value=self.selected)
+        self.reserve = self.patch(
+            "reserve_profile_slot", return_value=(True, 1, None)
+        )
+        self.release = self.patch("release_profile_slot")
+        self.fetch = self.patch("fetch", side_effect=writes())
+        self.enqueue = self.patch("enqueue")
+        self.row = VodDownload.objects.create(
+            content_type="movie", content_uuid=uuid.uuid4(), title="Dune (2021)"
+        )
+        self.final = self.root / "Films" / "Dune (2021).mkv"
+        self.part = self.root / "Films" / "Dune (2021).mkv.part"
+
+    def patch(self, name, **kwargs):
+        patcher = mock.patch.object(tasks, name, **kwargs)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def run_task(self):
+        tasks.run_download(self.row.id)
+        self.row.refresh_from_db()
+
+    def test_success_renames_part_and_marks_done(self):
+        self.run_task()
+        self.assertEqual(self.row.status, "done")
+        self.assertEqual(self.row.relative_path, "Films/Dune (2021).mkv")
+        self.assertEqual(self.final.read_bytes(), b"video")
+        self.assertFalse(self.part.exists())
+        self.assertEqual((self.row.bytes_done, self.row.bytes_total), (5, 5))
+        self.release.assert_called_once()
+
+    def test_existing_unrelated_file_is_not_overwritten(self):
+        self.final.parent.mkdir(parents=True)
+        self.final.write_bytes(b"mine")
+        self.run_task()
+        self.assertEqual(self.final.read_bytes(), b"mine")
+        self.assertEqual(self.row.relative_path, "Films/Dune (2021) (2).mkv")
+
+    def test_no_free_slot_requeues(self):
+        self.reserve.return_value = (False, 1, "profile_full")
+        with mock.patch.object(tasks, "_has_source", return_value=True):
+            self.run_task()
+        self.assertEqual(self.row.status, "queued")
+        self.assertEqual(self.row.error, "En attente d'une connexion libre")
+        self.enqueue.assert_called_once_with(self.row.id, countdown=30)
+        self.fetch.assert_not_called()
+        self.release.assert_not_called()
+
+    def test_content_gone_fails(self):
+        self.select.return_value = None
+        self.run_task()
+        self.assertEqual(self.row.status, "failed")
+        self.assertEqual(self.row.error, "Contenu introuvable chez le fournisseur")
+        self.enqueue.assert_not_called()
+
+    def test_slot_released_on_every_failure(self):
+        for error in (
+            DownloadError("x", False),
+            DownloadCancelled(),
+            RuntimeError(URL),
+        ):
+            with self.subTest(error=type(error).__name__):
+                self.release.reset_mock()
+                self.fetch.side_effect = raises(error)
+                VodDownload.objects.filter(id=self.row.id).update(status="queued")
+                self.run_task()
+                self.release.assert_called_once_with(7, mock.ANY)
+                self.assertNotIn("provider", self.row.error)
+
+    def test_cancel_during_transfer_removes_part(self):
+        def cancelled_midway(url, headers, part_path, on_progress, **kwargs):
+            part_path.parent.mkdir(parents=True, exist_ok=True)
+            part_path.write_bytes(b"half")
+            VodDownload.objects.filter(id=self.row.id).update(status="cancelled")
+            self.assertFalse(on_progress(4, 10))
+            raise DownloadCancelled()
+
+        self.fetch.side_effect = cancelled_midway
+        self.run_task()
+        self.assertEqual(self.row.status, "cancelled")
+        self.assertFalse(self.part.exists())
+
+    def test_retry_limit(self):
+        self.fetch.side_effect = raises(DownloadError("coupure", True))
+        for expected in ("queued", "queued", "failed"):
+            self.run_task()
+            self.assertEqual(self.row.status, expected)
+        self.assertEqual(self.enqueue.call_count, 2)
+        self.enqueue.assert_called_with(self.row.id, countdown=60)
+        self.assertTrue(self.part.exists())
+
+    def test_source_change_discards_part(self):
+        self.part.parent.mkdir(parents=True)
+        self.part.write_bytes(b"other source")
+        VodDownload.objects.filter(id=self.row.id).update(
+            source_key="9:1", relative_path="Films/Dune (2021).mkv"
+        )
+
+        def expects_no_part(url, headers, part_path, on_progress, **kwargs):
+            self.assertFalse(part_path.exists())
+            return writes()(url, headers, part_path, on_progress)
+
+        self.fetch.side_effect = expects_no_part
+        self.run_task()
+        self.assertEqual(self.row.status, "done")
+        self.assertEqual(self.row.source_key, "3:42")
+
+    def test_already_claimed_is_ignored(self):
+        VodDownload.objects.filter(id=self.row.id).update(status="downloading")
+        self.run_task()
+        self.select.assert_not_called()
+
+
+class RealSelectionTests(RootMixin, TestCase):
+    """Uses the VOD proxy's real source selection and Redis slot accounting."""
+
+    def test_downloads_from_provider_and_frees_the_slot(self):
+        account = M3UAccount.objects.create(
+            name="xc",
+            account_type="XC",
+            server_url="http://provider",
+            username="u",
+            password="p",
+            max_streams=1,
+            is_active=True,
+        )
+        profile = account.profiles.get(is_default=True)
+        movie = Movie.objects.create(name="Dune", year=2021)
+        M3UMovieRelation.objects.create(
+            m3u_account=account,
+            movie=movie,
+            stream_id="42",
+            container_extension="mkv",
+        )
+        row = VodDownload.objects.create(
+            content_type="movie", content_uuid=movie.uuid, title="Dune"
+        )
+        redis = RedisClient.get_client()
+        key = profile_connections_key(profile.id)
+        redis.delete(key)
+        seen = {}
+
+        def fake_fetch(url, headers, part_path, on_progress, **kwargs):
+            seen.update(url=url, slots=int(redis.get(key) or 0))
+            return writes()(url, headers, part_path, on_progress)
+
+        with mock.patch.object(tasks, "fetch", side_effect=fake_fetch):
+            tasks.run_download(row.id)
+
+        row.refresh_from_db()
+        self.assertEqual(row.status, "done")
+        self.assertEqual(seen, {"url": URL, "slots": 1})
+        self.assertEqual(int(redis.get(key) or 0), 0)
+
+
+class RequeueTests(TestCase):
+    def test_requeue_unfinished(self):
+        rows = [
+            VodDownload.objects.create(
+                content_type="movie",
+                content_uuid=uuid.uuid4(),
+                title=status,
+                status=status,
+            )
+            for status in ("downloading", "queued", "done")
+        ]
+        with mock.patch.object(tasks, "enqueue") as enqueue:
+            self.assertEqual(tasks.requeue_unfinished(), 2)
+        self.assertEqual(
+            [c.args[0] for c in enqueue.call_args_list], [rows[0].id, rows[1].id]
+        )
+        rows[0].refresh_from_db()
+        self.assertEqual(rows[0].status, "queued")
+
+    def test_task_is_routed_to_the_downloads_queue(self):
+        from dispatcharr.celery import app
+
+        self.assertEqual(
+            app.conf.task_routes["apps.downloads.tasks.run_download"],
+            {"queue": "downloads"},
+        )
