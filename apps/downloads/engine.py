@@ -24,7 +24,9 @@ class DownloadCancelled(Exception):
     pass
 
 
-def fetch(url, headers, part_path, on_progress, session=requests) -> int:
+def fetch(
+    url, headers, part_path, on_progress, session=requests, expected_total=None
+) -> int:
     part_path = Path(part_path)
     part_path.parent.mkdir(parents=True, exist_ok=True)
     offset = part_path.stat().st_size if part_path.exists() else 0
@@ -38,7 +40,7 @@ def fetch(url, headers, part_path, on_progress, session=requests) -> int:
             url, headers=request_headers, stream=True, timeout=(10, 60)
         )
         try:
-            return _receive(response, part_path, offset, on_progress)
+            return _receive(response, part_path, offset, on_progress, expected_total)
         finally:
             response.close()
     except requests.RequestException:
@@ -46,7 +48,7 @@ def fetch(url, headers, part_path, on_progress, session=requests) -> int:
         raise DownloadError("Connexion au fournisseur interrompue", True) from None
 
 
-def _receive(response, part_path, offset, on_progress):
+def _receive(response, part_path, offset, on_progress, expected_total):
     status = response.status_code
     if status == 416:
         part_path.unlink(missing_ok=True)
@@ -66,6 +68,9 @@ def _receive(response, part_path, offset, on_progress):
             part_path.unlink(missing_ok=True)
             raise DownloadError("Reprise incohérente du fournisseur", True)
         total = int(match.group(2))
+        if expected_total and total != expected_total:
+            part_path.unlink(missing_ok=True)
+            raise DownloadError("Le fichier a changé chez le fournisseur", True)
     else:
         offset = 0
         total = int(length) if length is not None else None

@@ -34,9 +34,19 @@ class BuildRelativePathTests(SimpleTestCase):
             build_relative_path(episode("Lost", 2, 1), "episode", "mkv", set()),
             "Séries/Lost/Saison 02/Lost - S02E01.mkv",
         )
+        untitled = episode("Lost", None, None)
+        untitled.name = ""
         self.assertEqual(
-            build_relative_path(episode("Lost", None, None), "episode", "mkv", set()),
+            build_relative_path(untitled, "episode", "mkv", set()),
             "Séries/Lost/Saison 00/Lost - S00E00.mkv",
+        )
+
+    def test_episode_without_number_is_named_after_its_title(self):
+        content = episode("Lost", None, None)
+        content.name = "Pilot"
+        self.assertEqual(
+            build_relative_path(content, "episode", "mkv", set()),
+            "Séries/Lost/Saison 00/Lost - Pilot.mkv",
         )
 
     def test_same_title_does_not_overwrite(self):

@@ -41,6 +41,10 @@ def build_relative_path(content_obj, content_type, extension, taken) -> str:
         number = content_obj.episode_number or 0
         folder = f"Séries/{series}/Saison {season:02d}"
         stem = f"{series} - S{season:02d}E{number:02d}"
+        # Without any number, the episode title is what tells files apart.
+        if not season and not number and content_obj.name:
+            room = MAX_NAME_BYTES - len(f"{series} - ".encode())
+            stem = f"{series} - {_clean(content_obj.name, max(room, 20))}"
 
     # macOS file systems ignore case by default.
     used = {path.casefold() for path in taken}

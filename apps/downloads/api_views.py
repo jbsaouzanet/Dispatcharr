@@ -11,7 +11,7 @@ from apps.downloads.serializers import (
     VodDownloadSerializer,
 )
 from apps.downloads.tasks import enqueue
-from apps.vod.models import Episode, Movie
+from apps.vod.models import Episode, M3UEpisodeRelation, M3UMovieRelation, Movie
 
 
 def _title(content, content_type):
@@ -24,6 +24,37 @@ def _title(content, content_type):
     season = content.season_number or 0
     number = content.episode_number or 0
     return f"{content.series.name} - S{season:02d}E{number:02d} - {content.name}"[:600]
+
+
+def _relink_refreshed_content():
+    """A catalogue refresh can recreate content under a new UUID.
+
+    The provider's own account and stream id still identify it.
+    """
+    for content_type, model, relations, field in (
+        ("movie", Movie, M3UMovieRelation, "movie"),
+        ("episode", Episode, M3UEpisodeRelation, "episode"),
+    ):
+        rows = VodDownload.objects.filter(content_type=content_type).exclude(
+            source_key=""
+        )
+        orphans = rows.exclude(content_uuid__in=model.objects.values("uuid"))
+        for row in orphans:
+            account_id, _, stream_id = row.source_key.partition(":")
+            relation = (
+                relations.objects.filter(
+                    m3u_account_id=account_id, stream_id=stream_id
+                )
+                .select_related(field)
+                .first()
+            )
+            if relation is None:
+                continue
+            new_uuid = getattr(relation, field).uuid
+            if not VodDownload.objects.filter(
+                content_type=content_type, content_uuid=new_uuid
+            ).exists():
+                VodDownload.objects.filter(id=row.id).update(content_uuid=new_uuid)
 
 
 def _remove_files(row, include_final):
@@ -46,6 +77,10 @@ class VodDownloadViewSet(
     permission_classes = [IsAdmin]
     pagination_class = None
 
+    def list(self, request, *args, **kwargs):
+        _relink_refreshed_content()
+        return super().list(request, *args, **kwargs)
+
     def create(self, request):
         payload = CreateDownloadsSerializer(data=request.data)
         payload.is_valid(raise_exception=True)
@@ -64,6 +99,7 @@ class VodDownloadViewSet(
                 {"error": "Contenu introuvable"}, status=status.HTTP_400_BAD_REQUEST
             )
 
+        _relink_refreshed_content()
         to_enqueue = []
         skipped = 0
         with transaction.atomic():

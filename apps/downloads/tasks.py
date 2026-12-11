@@ -6,6 +6,7 @@ import time
 from contextlib import contextmanager
 
 from celery import shared_task
+from django.db import close_old_connections, connection
 
 from apps.downloads.engine import DownloadCancelled, DownloadError, fetch
 from apps.downloads.models import VodDownload
@@ -102,12 +103,19 @@ def _abandoned(download_id) -> bool:
 
 
 def _has_source(row) -> bool:
+    """True when a URL can be built, so only a busy connection can be in the way."""
     model = Movie if row.content_type == "movie" else Episode
-    return model.objects.filter(
-        uuid=row.content_uuid,
-        m3u_relations__m3u_account__is_active=True,
-        m3u_relations__m3u_account__account_type="XC",
-    ).exists()
+    content = model.objects.filter(uuid=row.content_uuid).first()
+    if content is None:
+        return False
+    relations = content.m3u_relations.filter(
+        m3u_account__is_active=True, m3u_account__account_type="XC"
+    ).select_related("m3u_account")
+    return any(
+        relation.get_stream_url(profile)
+        for relation in relations
+        for profile in relation.m3u_account.profiles.filter(is_active=True)
+    )
 
 
 def _relation_for(selected):
@@ -148,6 +156,7 @@ def _transfer(row, selected):
         # A partial file from another source must not be completed by this one.
         _part_of(resolve_inside_root(row.relative_path)).unlink(missing_ok=True)
         row.relative_path = ""
+        row.bytes_total = None
     if not row.relative_path:
         row.relative_path = _assign_path(
             row, selected["content_obj"], relation.container_extension
@@ -174,6 +183,7 @@ def _transfer(row, selected):
             {"User-Agent": account.get_user_agent_string(), "Accept": "*/*"},
             part,
             on_progress,
+            expected_total=row.bytes_total,
         )
     except DownloadCancelled:
         if _abandoned(row.id):
@@ -192,19 +202,53 @@ def _transfer(row, selected):
 @shared_task
 def run_download(download_id):
     with _provider_urls_not_logged():
-        _run(download_id)
+        try:
+            _run(download_id)
+        except Exception as error:
+            # Typically the database dropping while a failure was being saved.
+            logger.error("Download %s interrupted: %s", download_id, type(error).__name__)
+            _recover(download_id)
 
 
-def _run(download_id):
-    claimed = VodDownload.objects.filter(id=download_id, status="queued").update(
-        status="downloading", error=""
+def _recover(download_id):
+    """Do not leave a row "downloading" with no task behind it."""
+    for pause in (5, 30, 120):
+        time.sleep(pause)
+        try:
+            if not connection.in_atomic_block:
+                close_old_connections()
+            row = VodDownload.objects.filter(id=download_id).first()
+            if row is None or row.status != "downloading":
+                return
+            attempts = row.attempts + 1
+            retry = attempts < MAX_ATTEMPTS
+            if _update(
+                download_id,
+                status="queued" if retry else "failed",
+                attempts=attempts,
+                error="Erreur inattendue",
+            ) and retry:
+                enqueue(download_id, countdown=RETRY_SECONDS)
+            return
+        except Exception as error:
+            logger.error("Download %s not recovered: %s", download_id, type(error).__name__)
+
+
+def _claim(download_id) -> bool:
+    return bool(
+        VodDownload.objects.filter(id=download_id, status="queued").update(
+            status="downloading"
+        )
     )
-    if not claimed:
-        return
-    row = VodDownload.objects.get(id=download_id)
-    redis_client = None
-    reserved_profile_id = None
-    try:
+
+
+def _reserve(row):
+    """Wait for a free provider connection. None when there is nothing to do.
+
+    The single worker waits here rather than re-queueing every item, so the
+    others keep their order.
+    """
+    while True:
         selected = _select_vod_stream(
             row.content_type,
             row.content_uuid,
@@ -213,22 +257,40 @@ def _run(download_id):
         )
         if selected:
             redis_client = RedisClient.get_client()
-            if reserve_profile_slot(selected["m3u_profile"], redis_client)[0]:
-                reserved_profile_id = selected["m3u_profile"].id
-                redis_client.set(f"{SLOT_MARKER}{row.id}", reserved_profile_id)
+            profile = selected["m3u_profile"]
+            if reserve_profile_slot(profile, redis_client)[0]:
+                redis_client.set(f"{SLOT_MARKER}{row.id}", profile.id)
+                return selected, redis_client
+        elif not _has_source(row):
+            _update(
+                row.id,
+                status="failed",
+                error="Contenu introuvable chez le fournisseur",
+            )
+            return None
+        if not _update(row.id, status="queued", error=WAITING_MESSAGE):
+            return None
+        time.sleep(SLOT_WAIT_SECONDS)
+        if not connection.in_atomic_block:
+            close_old_connections()
+        if not _claim(row.id):
+            return None
+        row.refresh_from_db()
 
-        if reserved_profile_id is None:
-            if selected or _has_source(row):
-                if _update(row.id, status="queued", error=WAITING_MESSAGE):
-                    enqueue(row.id, countdown=SLOT_WAIT_SECONDS)
-            else:
-                _update(
-                    row.id,
-                    status="failed",
-                    error="Contenu introuvable chez le fournisseur",
-                )
+
+def _run(download_id):
+    if not _claim(download_id):
+        return
+    row = VodDownload.objects.get(id=download_id)
+    redis_client = None
+    reserved_profile_id = None
+    try:
+        reserved = _reserve(row)
+        if reserved is None:
             return
-
+        selected, redis_client = reserved
+        reserved_profile_id = selected["m3u_profile"].id
+        _update(row.id, error="")
         _transfer(row, selected)
     except DownloadCancelled:
         pass

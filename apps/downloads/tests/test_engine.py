@@ -153,3 +153,18 @@ class FetchTests(SimpleTestCase):
         error = self.assert_error(session, retryable=True)
         self.assertNotIn("secretpass", error.message)
         self.assertNotIn("secretpass", str(error))
+
+    def test_resume_is_refused_when_the_provider_file_changed(self):
+        self.seed(b"abc")
+        response = FakeResponse(
+            206,
+            {"Content-Type": "video/mp4", "Content-Range": "bytes 3-5/6"},
+            b"def",
+        )
+        with self.assertRaises(DownloadError) as caught:
+            fetch(
+                URL, {}, self.part, lambda done, total: True,
+                session=FakeSession(response), expected_total=9,
+            )
+        self.assertTrue(caught.exception.retryable)
+        self.assertFalse(self.part.exists())

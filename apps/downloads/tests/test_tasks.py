@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from django.db import OperationalError
 from django.test import TestCase
 
 from apps.downloads import tasks
@@ -111,15 +112,59 @@ class RunDownloadTests(RootMixin, TestCase):
         self.assertEqual(self.final.read_bytes(), b"mine")
         self.assertEqual(self.row.relative_path, "Films/Dune (2021) (2).mkv")
 
-    def test_no_free_slot_requeues(self):
-        self.reserve.return_value = (False, 1, "profile_full")
+    def test_waits_for_a_free_slot_without_requeueing(self):
+        # Waiting in place keeps the queue order and does not spam the logs.
+        self.reserve.side_effect = [(False, 1, "profile_full")] * 2 + [(True, 1, None)]
+        seen = []
+
+        def nap(seconds):
+            self.row.refresh_from_db()
+            seen.append((seconds, self.row.status, self.row.error))
+
         with mock.patch.object(tasks, "_has_source", return_value=True):
-            self.run_task()
-        self.assertEqual(self.row.status, "queued")
-        self.assertEqual(self.row.error, "En attente d'une connexion libre")
-        self.enqueue.assert_called_once_with(self.row.id, countdown=30)
+            with mock.patch.object(tasks.time, "sleep", side_effect=nap):
+                self.run_task()
+        waiting = (30, "queued", "En attente d'une connexion libre")
+        self.assertEqual(seen, [waiting, waiting])
+        self.assertEqual((self.row.status, self.row.error), ("done", ""))
+        self.enqueue.assert_not_called()
+
+    def test_cancel_while_waiting_for_a_slot(self):
+        self.reserve.return_value = (False, 1, "profile_full")
+
+        def cancel(seconds):
+            VodDownload.objects.filter(id=self.row.id).update(status="cancelled")
+
+        with mock.patch.object(tasks, "_has_source", return_value=True):
+            with mock.patch.object(tasks.time, "sleep", side_effect=cancel):
+                self.run_task()
+        self.assertEqual(self.row.status, "cancelled")
         self.fetch.assert_not_called()
         self.release.assert_not_called()
+
+    def test_resume_gives_the_engine_the_known_size(self):
+        VodDownload.objects.filter(id=self.row.id).update(
+            source_key="3:42", relative_path="Films/Dune (2021).mkv", bytes_total=9
+        )
+        self.run_task()
+        self.assertEqual(self.fetch.call_args.kwargs["expected_total"], 9)
+
+    def test_database_error_while_recording_a_failure_does_not_strand_the_row(self):
+        self.fetch.side_effect = raises(DownloadError("coupure", True))
+        real_update = tasks._update
+        failures = []
+
+        def flaky(download_id, **fields):
+            if "attempts" in fields and not failures:
+                failures.append(1)
+                raise OperationalError("server closed the connection")
+            return real_update(download_id, **fields)
+
+        with mock.patch.object(tasks, "_update", side_effect=flaky):
+            with mock.patch.object(tasks.time, "sleep"):
+                self.run_task()
+        self.assertEqual(self.row.status, "queued")
+        self.enqueue.assert_called_once()
 
     def test_content_gone_fails(self):
         self.select.return_value = None
@@ -301,6 +346,22 @@ class RealSelectionTests(RootMixin, TestCase):
         self.assertEqual(row.status, "done")
         self.assertTrue(messages)
         self.assertEqual([m for m in messages if "s3cretpw" in m], [])
+
+    def test_unusable_account_fails_instead_of_waiting_forever(self):
+        profile, row = self.make_movie()
+        profile.search_pattern = "no-such-text"
+        profile.replace_pattern = "x"
+        profile.save()
+
+        class Waited(BaseException):
+            pass
+
+        with mock.patch.object(tasks, "enqueue") as enqueue:
+            with mock.patch.object(tasks.time, "sleep", side_effect=Waited):
+                tasks.run_download(row.id)
+        row.refresh_from_db()
+        self.assertEqual(row.status, "failed")
+        enqueue.assert_not_called()
 
     def test_slot_left_by_a_crashed_worker_is_released_on_restart(self):
         profile, row = self.make_movie()

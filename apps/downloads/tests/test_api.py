@@ -8,7 +8,8 @@ from rest_framework.test import APIClient
 
 from apps.downloads.models import VodDownload
 from apps.downloads.tests.test_tasks import RootMixin
-from apps.vod.models import Episode, Movie, Series
+from apps.m3u.models import M3UAccount
+from apps.vod.models import Episode, M3UMovieRelation, Movie, Series
 
 User = get_user_model()
 BASE = "/api/downloads/"
@@ -100,6 +101,35 @@ class DownloadApiTests(RootMixin, TestCase):
         self.assertEqual(response.data, {"created": 0, "skipped": 1})
         self.assertEqual(VodDownload.objects.count(), 1)
         self.enqueue.assert_not_called()
+
+    def downloaded_before_a_catalogue_refresh(self):
+        account = M3UAccount.objects.create(
+            name="xc", account_type="XC", server_url="http://provider",
+            username="u", password="p", is_active=True,
+        )
+        movie = Movie.objects.create(name="Dune", year=2021)
+        M3UMovieRelation.objects.create(
+            m3u_account=account, movie=movie, stream_id="42"
+        )
+        (self.root / "Films").mkdir()
+        (self.root / "Films" / "Dune.mkv").write_bytes(b"v")
+        self.row(
+            status="done",
+            source_key=f"{account.id}:42",
+            relative_path="Films/Dune.mkv",
+        )
+        return movie
+
+    def test_list_follows_content_whose_uuid_changed(self):
+        movie = self.downloaded_before_a_catalogue_refresh()
+        items = self.client.get(BASE).data
+        self.assertEqual([str(i["content_uuid"]) for i in items], [str(movie.uuid)])
+
+    def test_content_whose_uuid_changed_is_not_downloaded_again(self):
+        movie = self.downloaded_before_a_catalogue_refresh()
+        response = self.create([str(movie.uuid)], content_type="movie")
+        self.assertEqual(response.data, {"created": 0, "skipped": 1})
+        self.assertEqual(VodDownload.objects.count(), 1)
 
     def test_create_movie_title(self):
         movie = Movie.objects.create(name="Dune", year=2021)
