@@ -474,7 +474,7 @@ const SeriesModal = ({ series, opened, onClose }) => {
   // A selection only makes sense for the series and source it was made on.
   useEffect(() => {
     setSelected(new Set());
-  }, [opened, series?.id, selectedProvider?.id]);
+  }, [opened, series?.id]);
 
   const setChecked = (episodes, checked) => {
     setSelected((previous) => {
@@ -512,6 +512,8 @@ const SeriesModal = ({ series, opened, onClose }) => {
   const onChangeSelectedProvider = (value) => {
     const provider = providers.find((p) => p.id.toString() === value);
     setSelectedProvider(provider);
+    // Another source has other episodes: the ticked ones no longer apply.
+    setSelected(new Set());
     if (provider) {
       const requestId = ++detailsRequestIdRef.current;
       setLoadingDetails(true);

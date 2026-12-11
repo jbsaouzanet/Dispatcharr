@@ -1,5 +1,11 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import {
+  act,
+  render,
+  screen,
+  fireEvent,
+  waitFor,
+} from '@testing-library/react';
 import SeriesModal from '../SeriesModal';
 import useVODStore from '../../store/useVODStore';
 import useVideoStore from '../../store/useVideoStore';
@@ -1028,6 +1034,21 @@ describe('SeriesModal', () => {
 
       await waitFor(() => expect(API.createDownloads).toHaveBeenCalled());
       expect(sentUuids()).toEqual(['episode-uuid-1', 'episode-uuid-2']);
+    });
+
+    it('keeps the selection when the sources arrive late', async () => {
+      let arrive;
+      mockVODStore.fetchSeriesProviders.mockReturnValue(
+        new Promise((resolve) => {
+          arrive = resolve;
+        })
+      );
+      await renderAdmin();
+      fireEvent.click(screen.getByLabelText('Sélectionner Second'));
+
+      await act(async () => arrive(mockProviders));
+
+      expect(downloadButton(1)).toBeEnabled();
     });
 
     it('keeps the selection across seasons', async () => {
