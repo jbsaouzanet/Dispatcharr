@@ -8,7 +8,12 @@ from contextlib import contextmanager
 from celery import shared_task
 from django.db import close_old_connections, connection
 
-from apps.downloads.engine import DownloadCancelled, DownloadError, fetch
+from apps.downloads.engine import (
+    DownloadCancelled,
+    DownloadError,
+    DownloadPreempted,
+    fetch,
+)
 from apps.downloads.models import VodDownload
 from apps.downloads.paths import build_relative_path, resolve_inside_root
 from apps.m3u.connection_pool import release_profile_slot, reserve_profile_slot
@@ -24,6 +29,9 @@ MAX_RETRY_SECONDS = 1800
 # Consecutive attempts without progress: about two and a half hours of outage.
 MAX_ATTEMPTS = 10
 WAITING_MESSAGE = "En attente d'une connexion libre"
+DVR_PAUSE_MESSAGE = "En pause : enregistrement TV en cours ou imminent"
+PLAYBACK_YIELD_MESSAGE = "En pause : session cédée à la lecture"
+PREEMPT_RETRY_SECONDS = 30
 # Says which profile slot a download holds, in case the worker dies holding it.
 SLOT_MARKER = "downloads:slot:"
 # These loggers print provider URLs, which carry the account password.
@@ -154,9 +162,35 @@ def _assign_path(row, content_obj, extension) -> str:
         taken.add(path)
 
 
-def _transfer(row, selected):
+def _priority_pause_reason(profile, redis_client=None) -> str | None:
+    """Return a pause reason if a DVR recording or playback yield owns this profile."""
+    if profile is None:
+        return None
+    try:
+        from apps.channels.recording_conflicts import (
+            download_yield_key,
+            find_blocking_dvr_for_profiles,
+            get_profile_capacity,
+        )
+
+        if redis_client is not None and getattr(profile, "id", None) is not None:
+            ykey = download_yield_key(profile.id)
+            if redis_client.exists(ykey):
+                redis_client.delete(ykey)
+                return PLAYBACK_YIELD_MESSAGE
+
+        if getattr(profile, "m3u_account", None) is not None and get_profile_capacity(profile) > 0:
+            if find_blocking_dvr_for_profiles([profile])["blocking"]:
+                return DVR_PAUSE_MESSAGE
+    except Exception:
+        return None
+    return None
+
+
+def _transfer(row, selected, redis_client=None):
     relation = _relation_for(selected)
     account = selected["m3u_account"]
+    profile = selected["m3u_profile"]
     source_key = f"{account.id}:{relation.stream_id}"
     if row.source_key and row.source_key != source_key and row.relative_path:
         # A partial file from another source must not be completed by this one.
@@ -173,10 +207,16 @@ def _transfer(row, selected):
     target = resolve_inside_root(row.relative_path)
     part = _part_of(target)
     last_report = 0.0
+    last_priority_check = 0.0
 
     def on_progress(done, total):
-        nonlocal last_report
+        nonlocal last_report, last_priority_check
         now = time.monotonic()
+        if now - last_priority_check >= 1:
+            last_priority_check = now
+            pause_reason = _priority_pause_reason(profile, redis_client)
+            if pause_reason:
+                raise DownloadPreempted(pause_reason)
         if now - last_report < 1 and done != total:
             return True
         last_report = now
@@ -261,10 +301,14 @@ def _reserve(row):
             row.m3u_account_id,
             row.stream_id or None,
         )
+        wait_message = WAITING_MESSAGE
         if selected:
             redis_client = RedisClient.get_client()
             profile = selected["m3u_profile"]
-            if reserve_profile_slot(profile, redis_client)[0]:
+            pause_reason = _priority_pause_reason(profile, redis_client)
+            if pause_reason:
+                wait_message = pause_reason
+            elif reserve_profile_slot(profile, redis_client)[0]:
                 redis_client.set(f"{SLOT_MARKER}{row.id}", profile.id)
                 return selected, redis_client
         elif not _has_source(row):
@@ -274,7 +318,7 @@ def _reserve(row):
                 error="Contenu introuvable chez le fournisseur",
             )
             return None
-        if not _update(row.id, status="queued", error=WAITING_MESSAGE):
+        if not _update(row.id, status="queued", error=wait_message):
             return None
         time.sleep(SLOT_WAIT_SECONDS)
         if not connection.in_atomic_block:
@@ -297,9 +341,12 @@ def _run(download_id):
         selected, redis_client = reserved
         reserved_profile_id = selected["m3u_profile"].id
         _update(row.id, error="")
-        _transfer(row, selected)
+        _transfer(row, selected, redis_client=redis_client)
     except DownloadCancelled:
         pass
+    except DownloadPreempted as error:
+        if _update(row.id, status="queued", error=error.message):
+            enqueue(row.id, countdown=PREEMPT_RETRY_SECONDS)
     except DownloadError as error:
         attempts = 1 if getattr(error, "progressed", False) else row.attempts + 1
         if error.retryable and attempts < MAX_ATTEMPTS:

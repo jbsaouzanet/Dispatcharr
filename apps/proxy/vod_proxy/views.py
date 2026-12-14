@@ -757,6 +757,56 @@ def _vod_playback_allowed(content_type, user):
     return True
 
 
+def _select_vod_stream_yielding(
+    content_type,
+    content_id,
+    preferred_m3u_account_id=None,
+    preferred_stream_id=None,
+    profile_id=None,
+    session_id=None,
+):
+    """Select a VOD stream, asking an active VodDownload to pause if it holds the slot."""
+    selected = _select_vod_stream(
+        content_type,
+        content_id,
+        preferred_m3u_account_id,
+        preferred_stream_id,
+        profile_id,
+        session_id,
+    )
+    if selected:
+        return selected
+
+    try:
+        from apps.channels.recording_conflicts import (
+            find_blocking_dvr_for_profiles,
+            get_vod_profiles,
+            request_vod_download_yield,
+        )
+
+        vod_profiles = get_vod_profiles(
+            "movie" if content_type == "movie" else "episode",
+            str(content_id),
+            m3u_account_id=preferred_m3u_account_id,
+        )
+        if (
+            vod_profiles
+            and not find_blocking_dvr_for_profiles(vod_profiles)["blocking"]
+            and request_vod_download_yield(vod_profiles, wait_seconds=3.0)
+        ):
+            return _select_vod_stream(
+                content_type,
+                content_id,
+                preferred_m3u_account_id,
+                preferred_stream_id,
+                profile_id,
+                session_id,
+            )
+    except Exception:
+        pass
+    return None
+
+
 @api_view(["GET"])
 @authentication_classes([JWTAuthentication, ApiKeyAuthentication, QueryParamJWTAuthentication])
 @permission_classes([AllowAny])
@@ -936,7 +986,7 @@ def stream_vod(
                     status=429
                 )
 
-        selected = _select_vod_stream(
+        selected = _select_vod_stream_yielding(
             content_type,
             content_id,
             preferred_m3u_account_id,
@@ -1090,7 +1140,7 @@ def head_vod(request, content_type, content_id, session_id=None, profile_id=None
             session_url = request.path
             logger.info(f"[VOD-HEAD] Using existing session: {session_id}")
 
-        selected = _select_vod_stream(
+        selected = _select_vod_stream_yielding(
             content_type,
             content_id,
             preferred_m3u_account_id,

@@ -84,4 +84,12 @@ check "commande réelle : shell de connexion" '[ -f "$out/Téléchargements/$fil
 reset; put "$DOWNLOADS_DIR/$film" film; rm -rf "$KOOFR_ROOT"
 run
 check "sans dossier Koofr, rien n'est créé" '[ ! -e "$KOOFR_ROOT" ] && [ -f "$DOWNLOADS_DIR/$film" ]'
+
+reset
+clip="TV/Match été/match (Q1).mkv"
+printf 'OFFLOAD\tclip\t3:q1\t%s\n' "$clip" > "$FAKE/list"
+put "$RECORDINGS_DIR/$clip" q1bytes
+run
+check "clip déplacé" '[ "$(cat "$out/Enregistrements/$clip" 2>/dev/null)" = q1bytes ] && [ ! -e "$RECORDINGS_DIR/$clip" ]'
+check "Dispatcharr prévenu pour le clip" 'grep -q "^moved clip 3:q1$" "$FAKE/moved"'
 exit $fail

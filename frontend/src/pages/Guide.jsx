@@ -26,7 +26,23 @@ import {
   Title,
   Tooltip,
 } from '@mantine/core';
-import { Clock, Search, X } from 'lucide-react';
+import { Bookmark, Check, Clock, Pencil, Search, X } from 'lucide-react';
+import {
+  addGuideFilterPreset,
+  deleteGuideFilterPreset,
+  hasActiveGuideFilters,
+  isPresetActive,
+  loadGuideFilterPresets,
+  renameGuideFilterPreset,
+  resolvePresetFilters,
+  saveGuideFilterPresets,
+  suggestPresetName,
+} from '../utils/guideFilterPresets';
+import {
+  findOverlappingRecordingsForProgram,
+  getActiveRecordingWindows,
+  scheduleRecordingWithConflictCheck,
+} from '../utils/recordingConflicts';
 import './guide.css';
 import useEPGsStore from '../store/epgs';
 import { useElementSize } from '@mantine/hooks';
@@ -102,6 +118,9 @@ const SeriesRecordingModal = React.lazy(
 const ProgramDetailModal = React.lazy(
   () => import('../components/ProgramDetailModal')
 );
+const RecordingConflictModal = React.lazy(
+  () => import('../components/forms/RecordingConflictModal')
+);
 import { showNotification } from '../utils/notificationUtils.js';
 import ErrorBoundary from '../components/ErrorBoundary.jsx';
 import useAuthStore from '../store/auth';
@@ -146,12 +165,21 @@ export default function TVChannelGuide({ startDate, endDate }) {
   const [existingRule, setExistingRule] = useState(null);
   const [rulesOpen, setRulesOpen] = useState(false);
   const [rules, setRules] = useState([]);
+  const [conflictState, setConflictState] = useState(null);
+  const [resolvingConflict, setResolvingConflict] = useState(false);
   const [initialScrollComplete, setInitialScrollComplete] = useState(false);
 
   // New filter states
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedGroupId, setSelectedGroupId] = useState('all');
   const [selectedProfileId, setSelectedProfileId] = useState('all');
+  const [filterPresets, setFilterPresets] = useState(() =>
+    loadGuideFilterPresets()
+  );
+  const [isSavingPreset, setIsSavingPreset] = useState(false);
+  const [presetNameDraft, setPresetNameDraft] = useState('');
+  const [editingPresetId, setEditingPresetId] = useState(null);
+  const [editingPresetName, setEditingPresetName] = useState('');
 
   const env_mode = useSettingsStore((s) => s.environment.env_mode);
 
@@ -317,15 +345,17 @@ export default function TVChannelGuide({ startDate, endDate }) {
   }, [channelGroups, guideChannels, allowAllGroups]);
 
   // Drop a selected group that is no longer in the visible set (profile change).
+  // Wait while channels for a newly selected profile are still loading so a
+  // preset switching both profile and group does not drop the target group.
   useEffect(() => {
-    if (selectedGroupId === 'all') return;
+    if (isChannelsLoading || selectedGroupId === 'all') return;
     const stillVisible = groupOptions.some(
       (o) => o.value === String(selectedGroupId)
     );
     if (!stillVisible) {
       setSelectedGroupId('all');
     }
-  }, [groupOptions, selectedGroupId]);
+  }, [groupOptions, isChannelsLoading, selectedGroupId]);
 
   // Timeline follows the loaded grid window (now−1h → now+24h initially),
   // expanding slightly when programs overhang chunk edges. Align the display
@@ -381,6 +411,11 @@ export default function TVChannelGuide({ startDate, endDate }) {
 
   const recordingsByProgramId = useMemo(
     () => mapRecordingsByProgramId(recordings),
+    [recordings]
+  );
+
+  const recordingWindows = useMemo(
+    () => getActiveRecordingWindows(recordings),
     [recordings]
   );
 
@@ -966,14 +1001,47 @@ export default function TVChannelGuide({ startDate, endDate }) {
       return;
     }
 
-    await createRecording({
+    const payload = {
       channel: `${channel.id}`,
       start_time: program.start_time,
       end_time: program.end_time,
       custom_properties: { program },
+    };
+
+    const result = await scheduleRecordingWithConflictCheck({
+      payload,
+      checkConflicts: API.checkRecordingConflicts,
+      createRecordingFn: createRecording,
+      onConflict: (conflictData, pendingPayload) => {
+        setConflictState({
+          conflictData,
+          payload: pendingPayload,
+          title: program.title,
+        });
+      },
     });
-    showNotification({ title: 'Recording scheduled' });
+    if (!result.conflict) {
+      showNotification({ title: 'Recording scheduled' });
+    }
   }, []);
+
+  const handleResolveConflict = useCallback(
+    async (resolution) => {
+      if (!conflictState) return;
+      try {
+        setResolvingConflict(true);
+        await createRecording({
+          ...conflictState.payload,
+          conflict_resolution: resolution,
+        });
+        setConflictState(null);
+        showNotification({ title: 'Recording scheduled' });
+      } finally {
+        setResolvingConflict(false);
+      }
+    },
+    [conflictState]
+  );
 
   const saveSeriesRule = useCallback(
     async (program, mode) => {
@@ -1150,6 +1218,13 @@ export default function TVChannelGuide({ startDate, endDate }) {
         PROGRAM_GAP_PX * 2;
 
       const recording = recordingsByProgramId.get(program.id);
+      const overlaps = recording
+        ? []
+        : findOverlappingRecordingsForProgram(
+            program,
+            recordingWindows,
+            channel?.id
+          );
 
       const programStartInView = leftPx + PROGRAM_GAP_PX;
       const programEndInView = leftPx + PROGRAM_GAP_PX + widthPx;
@@ -1183,6 +1258,11 @@ export default function TVChannelGuide({ startDate, endDate }) {
           <Paper
             elevation={2}
             className={`guide-program ${isLive ? 'live' : isPast ? 'past' : 'not-live'}`}
+            title={
+              overlaps.length > 0
+                ? `Conflit potentiel (1 session max) : ${overlaps.map((o) => o.title).join(', ')}`
+                : undefined
+            }
             style={{
               overflow: 'hidden',
               flexDirection: 'column',
@@ -1192,6 +1272,13 @@ export default function TVChannelGuide({ startDate, endDate }) {
                 : isPast
                   ? '#27272A'
                   : '#2c5282',
+              ...(overlaps.length > 0 && !isPast
+                ? {
+                    borderLeft: '3px solid #EA580C',
+                    backgroundImage:
+                      'repeating-linear-gradient(-45deg, rgba(234, 88, 12, 0.12), rgba(234, 88, 12, 0.12) 6px, transparent 6px, transparent 12px)',
+                  }
+                : {}),
             }}
             w={'100%'}
             h={'100%'}
@@ -1448,6 +1535,88 @@ export default function TVChannelGuide({ startDate, endDate }) {
     setSelectedProfileId('all');
   };
 
+  const currentFilters = useMemo(
+    () => ({ searchQuery, selectedGroupId, selectedProfileId }),
+    [searchQuery, selectedGroupId, selectedProfileId]
+  );
+
+  const filtersActive = useMemo(
+    () => hasActiveGuideFilters(currentFilters),
+    [currentFilters]
+  );
+
+  const updatePresets = useCallback((nextPresets) => {
+    setFilterPresets(nextPresets);
+    saveGuideFilterPresets(nextPresets);
+  }, []);
+
+  const openSavePreset = useCallback(() => {
+    setPresetNameDraft(
+      suggestPresetName({
+        ...currentFilters,
+        channelGroups,
+        profiles,
+        existingCount: filterPresets.length,
+      })
+    );
+    setIsSavingPreset(true);
+  }, [channelGroups, currentFilters, filterPresets.length, profiles]);
+
+  const confirmSavePreset = useCallback(() => {
+    const { presets: next, preset } = addGuideFilterPreset(filterPresets, {
+      name: presetNameDraft,
+      ...currentFilters,
+    });
+    if (!preset) return;
+    updatePresets(next);
+    setIsSavingPreset(false);
+    setPresetNameDraft('');
+  }, [currentFilters, filterPresets, presetNameDraft, updatePresets]);
+
+  const applyPreset = useCallback(
+    (preset) => {
+      const resolved = resolvePresetFilters(preset, {
+        channelGroups,
+        profiles,
+        allowAllGroups,
+      });
+      setSearchQuery(resolved.searchQuery);
+      setSelectedProfileId(resolved.selectedProfileId);
+      setSelectedGroupId(resolved.selectedGroupId);
+    },
+    [allowAllGroups, channelGroups, profiles]
+  );
+
+  const startRenamePreset = useCallback((preset, event) => {
+    event?.stopPropagation?.();
+    setEditingPresetId(preset.id);
+    setEditingPresetName(preset.name);
+  }, []);
+
+  const confirmRenamePreset = useCallback(() => {
+    if (!editingPresetId) return;
+    const next = renameGuideFilterPreset(
+      filterPresets,
+      editingPresetId,
+      editingPresetName
+    );
+    updatePresets(next);
+    setEditingPresetId(null);
+    setEditingPresetName('');
+  }, [editingPresetId, editingPresetName, filterPresets, updatePresets]);
+
+  const handleDeletePreset = useCallback(
+    (id, event) => {
+      event?.stopPropagation?.();
+      updatePresets(deleteGuideFilterPreset(filterPresets, id));
+      if (editingPresetId === id) {
+        setEditingPresetId(null);
+        setEditingPresetName('');
+      }
+    },
+    [editingPresetId, filterPresets, updatePresets]
+  );
+
   // Handle group selection changes, ensuring null becomes 'all'
   const handleGroupChange = (value) => {
     setSelectedGroupId(value || 'all');
@@ -1551,12 +1720,25 @@ export default function TVChannelGuide({ startDate, endDate }) {
             clearable={true} // Allow clearing the selection
           />
 
-          {(searchQuery !== '' ||
-            selectedGroupId !== 'all' ||
-            selectedProfileId !== 'all') && (
-            <Button variant="subtle" onClick={clearFilters} size="sm">
-              Clear Filters
-            </Button>
+          {filtersActive && (
+            <>
+              <Button variant="subtle" onClick={clearFilters} size="sm">
+                Clear Filters
+              </Button>
+              {!isSavingPreset && (
+                <Tooltip label="Save current filters as a quick preset">
+                  <Button
+                    variant="light"
+                    color="teal"
+                    size="sm"
+                    leftSection={<Bookmark size={14} />}
+                    onClick={openSavePreset}
+                  >
+                    Save Filter
+                  </Button>
+                </Tooltip>
+              )}
+            </>
           )}
 
           {canManage && (
@@ -1579,6 +1761,141 @@ export default function TVChannelGuide({ startDate, endDate }) {
             {filteredChannels.length === 1 ? 'channel' : 'channels'}
           </Text>
         </Flex>
+
+        {(isSavingPreset || filterPresets.length > 0) && (
+          <Flex
+            gap="xs"
+            align="center"
+            wrap="wrap"
+            mt="xs"
+            data-testid="guide-filter-presets"
+          >
+            {isSavingPreset && (
+              <Flex gap="xs" align="center">
+                <TextInput
+                  size="xs"
+                  w="190px"
+                  placeholder="Preset name..."
+                  value={presetNameDraft}
+                  onChange={(e) => setPresetNameDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      confirmSavePreset();
+                    } else if (e.key === 'Escape') {
+                      setIsSavingPreset(false);
+                    }
+                  }}
+                />
+                <Button
+                  size="xs"
+                  color="teal"
+                  disabled={!presetNameDraft.trim()}
+                  onClick={confirmSavePreset}
+                >
+                  Save
+                </Button>
+                <Button
+                  size="xs"
+                  variant="subtle"
+                  color="gray"
+                  onClick={() => setIsSavingPreset(false)}
+                >
+                  Cancel
+                </Button>
+              </Flex>
+            )}
+
+            {filterPresets.map((preset) => {
+              const active = isPresetActive(preset, currentFilters);
+              if (editingPresetId === preset.id) {
+                return (
+                  <Flex key={preset.id} gap={4} align="center">
+                    <TextInput
+                      size="xs"
+                      w="150px"
+                      placeholder="Rename preset..."
+                      value={editingPresetName}
+                      onChange={(e) => setEditingPresetName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          confirmRenamePreset();
+                        } else if (e.key === 'Escape') {
+                          setEditingPresetId(null);
+                        }
+                      }}
+                    />
+                    <ActionIcon
+                      size="xs"
+                      variant="subtle"
+                      color="teal"
+                      aria-label={`Confirm rename ${preset.name}`}
+                      onClick={confirmRenamePreset}
+                    >
+                      <Check size={12} />
+                    </ActionIcon>
+                    <ActionIcon
+                      size="xs"
+                      variant="subtle"
+                      color="gray"
+                      aria-label={`Cancel rename ${preset.name}`}
+                      onClick={() => setEditingPresetId(null)}
+                    >
+                      <X size={12} />
+                    </ActionIcon>
+                  </Flex>
+                );
+              }
+
+              return (
+                <Flex
+                  key={preset.id}
+                  align="center"
+                  gap={2}
+                  style={{
+                    borderRadius: '16px',
+                    border: active
+                      ? '1px solid #3BA882'
+                      : '1px solid rgba(255, 255, 255, 0.16)',
+                    backgroundColor: active ? '#245043' : 'rgba(255, 255, 255, 0.06)',
+                    padding: '2px 6px 2px 2px',
+                  }}
+                >
+                  <Button
+                    size="xs"
+                    variant="subtle"
+                    color={active ? 'teal' : 'gray'}
+                    onClick={() => applyPreset(preset)}
+                    style={{
+                      color: '#ffffff',
+                      height: '24px',
+                      paddingInline: '8px',
+                    }}
+                  >
+                    {preset.name}
+                  </Button>
+                  <ActionIcon
+                    size="xs"
+                    variant="subtle"
+                    color="gray"
+                    aria-label={`Rename preset ${preset.name}`}
+                    onClick={(e) => startRenamePreset(preset, e)}
+                  >
+                    <Pencil size={11} />
+                  </ActionIcon>
+                  <ActionIcon
+                    size="xs"
+                    variant="subtle"
+                    color="gray"
+                    aria-label={`Delete preset ${preset.name}`}
+                    onClick={(e) => handleDeletePreset(preset.id, e)}
+                  >
+                    <X size={12} />
+                  </ActionIcon>
+                </Flex>
+              );
+            })}
+          </Flex>
+        )}
       </Flex>
 
       {/* Guide container with headers and scrollable content */}
@@ -1587,7 +1904,11 @@ export default function TVChannelGuide({ startDate, endDate }) {
           flexDirection: 'column',
         }}
         display={'flex'}
-        h={'calc(100vh - 120px)'}
+        h={
+          isSavingPreset || filterPresets.length > 0
+            ? 'calc(100vh - 160px)'
+            : 'calc(100vh - 120px)'
+        }
       >
         {/* Logo header - Sticky, non-scrollable */}
         <Box
@@ -1780,6 +2101,22 @@ export default function TVChannelGuide({ startDate, endDate }) {
                   ? (program) => openRecordChoice(program, selectedChannel)
                   : undefined
               }
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
+
+      {/* Single-session DVR conflict modal */}
+      {conflictState && (
+        <ErrorBoundary inline>
+          <Suspense fallback={<LoadingOverlay />}>
+            <RecordingConflictModal
+              opened={!!conflictState}
+              onClose={() => setConflictState(null)}
+              conflictData={conflictState.conflictData}
+              programTitle={conflictState.title}
+              onResolve={handleResolveConflict}
+              submitting={resolvingConflict}
             />
           </Suspense>
         </ErrorBoundary>

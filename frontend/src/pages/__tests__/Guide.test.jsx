@@ -9,7 +9,7 @@ import useEPGsStore from '../../store/epgs';
 import useSettingsStore from '../../store/settings';
 import useVideoStore from '../../store/useVideoStore';
 import useAuthStore from '../../store/auth';
-import useBrowserStorage from '../../hooks/useBrowserStorage';
+import useBrowserStorage, { writeStoredJSON } from '../../hooks/useBrowserStorage';
 import * as guideUtils from '../../utils/guideUtils';
 import * as recordingCardUtils from '../../utils/cards/RecordingCardUtils.js';
 import * as dateTimeUtils from '../../utils/dateTimeUtils.js';
@@ -159,12 +159,20 @@ vi.mock('@mantine/core', async () => {
         {children}
       </span>
     ),
-    ActionIcon: ({ children, onClick, variant, size, color }) => (
+    ActionIcon: ({
+      children,
+      onClick,
+      variant,
+      size,
+      color,
+      'aria-label': ariaLabel,
+    }) => (
       <button
         onClick={onClick}
         data-variant={variant}
         data-size={size}
         data-color={color}
+        aria-label={ariaLabel}
       >
         {children}
       </button>
@@ -881,6 +889,82 @@ describe('Guide', () => {
       // Allow React StrictMode double-invoke; time-extend must not add channel fetches.
       expect(channelCalls).toBeLessThanOrEqual(2);
       expect(API.getChannelsSummary).toHaveBeenCalledTimes(channelCalls);
+    });
+  });
+
+  describe('Filter Presets', () => {
+    it('saves, reapplies after clearing, renames, and deletes a filter preset', async () => {
+      vi.useRealTimers();
+      writeStoredJSON.mockClear();
+
+      const user = userEvent.setup({ delay: null });
+      render(<Guide />);
+
+      await waitFor(() => {
+        expect(screen.getByText('TV Guide')).toBeInTheDocument();
+      });
+
+      const searchInput = screen.getByPlaceholderText('Search channels...');
+      await user.type(searchInput, 'News');
+
+      const groupSelect = screen.getByLabelText('Filter by group');
+      await user.selectOptions(groupSelect, 'group-1');
+
+      const profileSelect = screen.getByLabelText('Filter by profile');
+      await user.selectOptions(profileSelect, 'profile-1');
+
+      const saveFilterBtn = screen.getByRole('button', { name: /Save Filter/i });
+      fireEvent.click(saveFilterBtn);
+
+      const nameInput = screen.getByPlaceholderText('Preset name...');
+      fireEvent.change(nameInput, { target: { value: 'Morning News' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+      expect(
+        screen.getByRole('button', { name: 'Morning News' })
+      ).toBeInTheDocument();
+      expect(writeStoredJSON).toHaveBeenCalledWith(
+        'tvGuide.filterPresets',
+        expect.arrayContaining([
+          expect.objectContaining({
+            name: 'Morning News',
+            searchQuery: 'News',
+            selectedGroupId: 'group-1',
+            selectedProfileId: 'profile-1',
+          }),
+        ])
+      );
+
+      fireEvent.click(screen.getAllByText('Clear Filters')[0]);
+      expect(searchInput.value).toBe('');
+      expect(groupSelect.value).toBe('all');
+      expect(profileSelect.value).toBe('all');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Morning News' }));
+      await waitFor(() => {
+        expect(searchInput.value).toBe('News');
+        expect(groupSelect.value).toBe('group-1');
+        expect(profileSelect.value).toBe('profile-1');
+      });
+
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Rename preset Morning News' })
+      );
+      const renameInput = screen.getByPlaceholderText('Rename preset...');
+      fireEvent.change(renameInput, { target: { value: 'Evening News' } });
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Confirm rename Morning News' })
+      );
+      expect(
+        screen.getByRole('button', { name: 'Evening News' })
+      ).toBeInTheDocument();
+
+      fireEvent.click(
+        screen.getByRole('button', { name: 'Delete preset Evening News' })
+      );
+      expect(
+        screen.queryByRole('button', { name: 'Evening News' })
+      ).not.toBeInTheDocument();
     });
   });
 });

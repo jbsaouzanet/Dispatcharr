@@ -22,6 +22,7 @@ vi.mock('../../../utils/notificationUtils.js', () => ({
 vi.mock('../../../utils/forms/RecordingUtils.js', () => ({
   buildRecurringPayload: vi.fn((v) => v),
   buildSinglePayload: vi.fn((v) => v),
+  checkRecordingConflicts: vi.fn(),
   createRecording: vi.fn(),
   createRecurringRule: vi.fn(),
   sortedChannelOptions: vi.fn(() => [{ value: 'ch-1', label: '501 - HBO' }]),

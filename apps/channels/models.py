@@ -1061,6 +1061,27 @@ class Channel(models.Model):
                     profile, redis_client
                 )
 
+                if not reserved:
+                    # If a VOD download is holding this profile slot (and no DVR blocks),
+                    # ask the download to pause so live playback can take over.
+                    try:
+                        from apps.channels.recording_conflicts import (
+                            find_blocking_dvr_for_profiles,
+                            request_vod_download_yield,
+                        )
+
+                        dvr_block = find_blocking_dvr_for_profiles(
+                            [profile], exclude_channel_id=self.id
+                        )
+                        if not dvr_block["blocking"] and request_vod_download_yield(
+                            [profile], redis_client=redis_client, wait_seconds=3.0
+                        ):
+                            reserved, current_count, failure_reason = reserve_profile_slot(
+                                profile, redis_client
+                            )
+                    except Exception:
+                        pass
+
                 if reserved:
                     # Slot reserved — assign stream to this channel
                     redis_client.set(f"channel_stream:{self.id}", stream.id)

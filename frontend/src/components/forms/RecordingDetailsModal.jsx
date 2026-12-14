@@ -7,7 +7,7 @@ import {
   useTimeHelpers,
 } from '../../utils/dateTimeUtils.js';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Check, Pencil, RefreshCcw, X } from 'lucide-react';
+import { Check, Pencil, RefreshCcw, Scissors, Trash2, X } from 'lucide-react';
 import {
   ActionIcon,
   Badge,
@@ -17,6 +17,7 @@ import {
   Group,
   Image,
   Modal,
+  Progress,
   Stack,
   Text,
   Textarea,
@@ -24,10 +25,16 @@ import {
 } from '@mantine/core';
 import useVideoStore from '../../store/useVideoStore.jsx';
 import defaultLogo from '../../images/logo.png';
+import RecordingSplitModal from './RecordingSplitModal.jsx';
 import {
   deleteRecordingById,
+  deleteRecordingClip,
+  formatClipDuration,
+  formatClipSize,
   getChannelLogoUrl,
+  getClipUrl,
   getPosterUrl,
+  getRecordingProgressInfo,
   getRecordingUrl,
   getSeasonLabel,
   getShowVideoUrl,
@@ -156,6 +163,8 @@ const RecordingDetailsModal = ({
   const { timeFormat: timeformat, dateYearFormat } = useDateTimeFormat();
 
   const [editing, setEditing] = useState(false);
+  const [splitOpen, setSplitOpen] = useState(false);
+  const [deletingClipId, setDeletingClipId] = useState(null);
 
   // Prefer the store version of the recording for live updates
   // (e.g., after artwork refresh or metadata edit via WebSocket).
@@ -216,7 +225,9 @@ const RecordingDetailsModal = ({
   const ratingSystem = customProps.rating_system || 'MPAA';
 
   const fileUrl = customProps.file_url || customProps.output_file_url;
+  const originalDeleted = Boolean(customProps.original_deleted);
   const canWatchRecording =
+    !originalDeleted &&
     (customProps.status === 'completed' ||
       customProps.status === 'stopped' ||
       customProps.status === 'interrupted' ||
@@ -370,6 +381,44 @@ const RecordingDetailsModal = ({
     }
   };
 
+  const progressInfo = getRecordingProgressInfo?.(customProps) || null;
+  const isProcessing = Boolean(progressInfo);
+  const derivedClips = Array.isArray(customProps.derived_clips)
+    ? customProps.derived_clips
+    : [];
+  const isFinishedStatus =
+    customProps.status === 'completed' ||
+    customProps.status === 'stopped' ||
+    customProps.status === 'interrupted';
+
+  const handleWatchClip = (clip) => {
+    const clipUrl = getClipUrl(clip, env_mode);
+    if (!clipUrl) return;
+    useVideoStore.getState().showVideo(clipUrl, 'vod', {
+      name: `${recordingName} (${clip.label || 'Clip'})`,
+      logo: { url: livePosterUrl },
+    });
+  };
+
+  const handleDeleteClip = async (clipId) => {
+    if (!safeRecording?.id || !clipId) return;
+    setDeletingClipId(clipId);
+    try {
+      await deleteRecordingClip(safeRecording.id, clipId);
+      await useChannelsStore.getState().fetchRecordings?.();
+      showNotification({
+        title: 'Clip deleted',
+        message: 'Derived clip removed (original recording preserved)',
+        color: 'gray',
+        autoClose: 2000,
+      });
+    } catch (error) {
+      console.error('Failed to delete recording clip', error);
+    } finally {
+      setDeletingClipId(null);
+    }
+  };
+
   if (!recording) return null;
 
   const WatchLive = () => {
@@ -403,7 +452,9 @@ const RecordingDetailsModal = ({
     );
   };
 
-  const folder = isOnHost() && recordingFolderUrl(customProps.file_path);
+  const folder =
+    isOnHost() &&
+    recordingFolderUrl(customProps.file_path || derivedClips[0]?.file_path);
 
   const OpenFolder = () => {
     return (
@@ -520,15 +571,33 @@ const RecordingDetailsModal = ({
               {onWatchRecording && folder && <OpenFolder />}
               {canManage && onEdit && isAfter(start, userNow()) && <Edit />}
               {canManage &&
-                (customProps.status === 'completed' ||
-                  customProps.status === 'stopped' ||
-                  customProps.status === 'interrupted') &&
+                !originalDeleted &&
+                isFinishedStatus &&
+                Boolean(fileUrl) && (
+                  <Button
+                    size="xs"
+                    variant="light"
+                    color="indigo"
+                    leftSection={<Scissors size={12} />}
+                    disabled={isProcessing}
+                    onClick={(e) => {
+                      e?.stopPropagation?.();
+                      setSplitOpen(true);
+                    }}
+                  >
+                    Split Video
+                  </Button>
+                )}
+              {canManage &&
+                !originalDeleted &&
+                isFinishedStatus &&
                 (!customProps?.comskip ||
                   customProps?.comskip?.status !== 'completed') && (
                   <Button
                     size="xs"
                     variant="light"
                     color="teal"
+                    disabled={isProcessing}
                     onClick={handleRunComskip}
                   >
                     Remove commercials
@@ -536,6 +605,24 @@ const RecordingDetailsModal = ({
                 )}
             </Group>
           </Group>
+          {progressInfo && (
+            <Stack gap={4}>
+              <Group justify="space-between">
+                <Text size="xs" c="blue.3">
+                  {progressInfo.label}
+                </Text>
+                <Text size="xs" fw={600} c="blue.3">
+                  {progressInfo.percent}%
+                </Text>
+              </Group>
+              <Progress
+                value={progressInfo.percent}
+                size="sm"
+                color="indigo"
+                animated
+              />
+            </Stack>
+          )}
           <Text size="sm">
             {format(start, `${dateYearFormat} ${timeformat}`)} –{' '}
             {format(end, timeformat)}
@@ -573,6 +660,88 @@ const RecordingDetailsModal = ({
                   </Text>
                   <Text size="xs">{v}</Text>
                 </Group>
+              ))}
+            </Stack>
+          )}
+          {derivedClips.length > 0 && (
+            <Stack gap={6} pt={8}>
+              <Group justify="space-between" align="center">
+                <Text fw={600} size="sm">
+                  Processed Clips
+                </Text>
+                <Text size="xs" c="dimmed">
+                  {originalDeleted
+                    ? 'Original file deleted'
+                    : 'Original full video is kept'}
+                </Text>
+              </Group>
+              {derivedClips.map((clip) => (
+                <Card
+                  key={clip.id}
+                  withBorder
+                  radius="sm"
+                  padding="xs"
+                  style={{ backgroundColor: '#27272A' }}
+                >
+                  <Group justify="space-between" wrap="nowrap">
+                    <Stack gap={2} style={{ minWidth: 0 }}>
+                      <Group gap={6}>
+                        <Text size="sm" fw={600}>
+                          {clip.label || 'Clip'}
+                        </Text>
+                        {clip.ads_removed && (
+                          <Badge size="xs" color="teal" variant="light">
+                            No Ads
+                          </Badge>
+                        )}
+                        {clip.boundary_source && (
+                          <Badge size="xs" color="indigo" variant="light">
+                            {clip.boundary_source === 'comskip_halftime'
+                              ? 'Halftime break'
+                              : clip.boundary_source === 'comskip_break'
+                                ? 'Ad break'
+                                : clip.boundary_source === 'audio_black_detect'
+                                  ? 'A/V break'
+                                  : 'Time split'}
+                          </Badge>
+                        )}
+                      </Group>
+                      <Text size="xs" c="dimmed">
+                        {[
+                          clip.duration_sec
+                            ? formatClipDuration?.(clip.duration_sec)
+                            : null,
+                          clip.size_bytes
+                            ? formatClipSize?.(clip.size_bytes)
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(' • ')}
+                      </Text>
+                    </Stack>
+                    <Group gap={6} wrap="nowrap">
+                      <Button
+                        size="xs"
+                        variant="default"
+                        onClick={() => handleWatchClip(clip)}
+                      >
+                        Watch
+                      </Button>
+                      {canManage && (
+                        <ActionIcon
+                          size="sm"
+                          variant="subtle"
+                          color="red"
+                          aria-label={`Delete ${clip.label || 'clip'}`}
+                          loading={deletingClipId === clip.id}
+                          onClick={() => handleDeleteClip(clip.id)}
+                        >
+                          <Trash2 size={14} />
+                        </ActionIcon>
+                      )}
+                    </Group>
+                  </Group>
+                </Card>
               ))}
             </Stack>
           )}
@@ -651,6 +820,11 @@ const RecordingDetailsModal = ({
       }}
     >
       {isSeriesGroup ? Series() : Movie()}
+      <RecordingSplitModal
+        opened={splitOpen}
+        onClose={() => setSplitOpen(false)}
+        recording={safeRecording}
+      />
     </Modal>
   );
 };

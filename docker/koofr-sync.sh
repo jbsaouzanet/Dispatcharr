@@ -44,7 +44,7 @@ printf '%s\n' "$list" | while IFS=$'\t' read -r tag kind id relative; do
     case "/$relative/" in */../*) continue ;; esac
     case "$kind" in
         download) base="$downloads" area="Téléchargements" ;;
-        recording) base="$recordings" area="Enregistrements" ;;
+        recording|clip) base="$recordings" area="Enregistrements" ;;
         *) continue ;;
     esac
     source="$base/$relative"

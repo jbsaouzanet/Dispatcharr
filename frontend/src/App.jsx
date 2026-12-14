@@ -28,6 +28,7 @@ import useAuthStore from './store/auth';
 import useBrowserStorage from './hooks/useBrowserStorage';
 import { useMediaQuery } from '@mantine/hooks';
 import FloatingVideo from './components/FloatingVideo';
+import PlaybackConflictModal from './components/PlaybackConflictModal';
 import { WebsocketProvider } from './WebSocket';
 import { Box, AppShell, MantineProvider } from '@mantine/core';
 import '@mantine/core/styles.css'; // Ensure Mantine global styles load
@@ -231,6 +232,7 @@ const App = () => {
         </WebsocketProvider>
 
         <FloatingVideo />
+        <PlaybackConflictModal />
       </ErrorBoundary>
     </MantineProvider>
   );

@@ -2211,6 +2211,12 @@ def run_recording(recording_id, channel_id, start_time_str, end_time_str):
     _ffmpeg_retry_window = _dvr_ffmpeg_retry_window_seconds()
 
     if not interrupted and hls_dir:
+        try:
+            from apps.channels.recording_conflicts import preempt_playback_for_recording
+            preempt_playback_for_recording(channel, recording_id)
+        except Exception as _pe:
+            logger.debug(f"DVR recording {recording_id}: preemption hook skipped: {_pe}")
+
         stream_url = _dvr_capture_url(
             base, channel.uuid, CoreSettings.get_dvr_output_profile_id()
         )
@@ -3205,281 +3211,61 @@ def _comskip_hw_accel_flag(hw_accel: str) -> str | None:
 
 @shared_task
 def comskip_process_recording(recording_id: int):
-    """Run comskip on the MKV to remove commercials and replace the file in place.
-    Safe to call even if comskip is not installed; stores status in custom_properties.comskip.
+    """Run non-destructive comskip on the recording, preserving the original file.
+
+    Stores progress/status in ``custom_properties.comskip`` and writes the
+    commercial-free copy to ``custom_properties.derived_clips``.
     """
-    import shutil
-    from django.db import DatabaseError
+    from apps.channels.dvr_split import process_recording_media
     from .models import Recording
-    # Helper to broadcast status over websocket
-    def _ws(status: str, extra: dict | None = None):
-        try:
-            from core.utils import send_websocket_update
-            payload = {"success": True, "type": "comskip_status", "status": status, "recording_id": recording_id}
-            if extra:
-                payload.update(extra)
-            send_websocket_update('updates', 'update', payload)
-        except Exception:
-            pass
 
     try:
         rec = Recording.objects.get(id=recording_id)
     except Recording.DoesNotExist:
         return "not_found"
 
-    cp = rec.custom_properties.copy() if isinstance(rec.custom_properties, dict) else {}
-
-    def _persist_custom_properties():
-        """Persist updated custom_properties without raising if the row disappeared."""
-        try:
-            updated = Recording.objects.filter(pk=recording_id).update(custom_properties=cp)
-            if not updated:
-                logger.warning(
-                    "Recording %s vanished before comskip status could be saved",
-                    recording_id,
-                )
-                return False
-        except DatabaseError as db_err:
-            logger.warning(
-                "Failed to persist comskip status for recording %s: %s",
-                recording_id,
-                db_err,
-            )
-            return False
-        except Exception as unexpected:
-            logger.warning(
-                "Unexpected error while saving comskip status for recording %s: %s",
-                recording_id,
-                unexpected,
-            )
-            return False
-        return True
-    file_path = (cp or {}).get("file_path")
+    cp = rec.custom_properties if isinstance(rec.custom_properties, dict) else {}
+    file_path = cp.get("file_path")
     if not file_path or not os.path.exists(file_path):
         return "no_file"
 
     if isinstance(cp.get("comskip"), dict) and cp["comskip"].get("status") == "completed":
         return "already_processed"
 
-    comskip_bin = shutil.which("comskip")
-    if not comskip_bin:
-        cp["comskip"] = {"status": "skipped", "reason": "comskip_not_installed"}
-        _persist_custom_properties()
-        _ws('skipped', {"reason": "comskip_not_installed"})
-        return "comskip_missing"
+    return process_recording_media(
+        recording_id,
+        remove_ads=True,
+        keep_no_ads_full=True,
+        split_mode="none",
+        ws_event_type="comskip_status",
+        respect_comskip_mark_mode=True,
+    )
 
-    base, _ = os.path.splitext(file_path)
-    edl_path = f"{base}.edl"
 
-    # Notify start
-    _ws('started', {"title": (cp.get('program') or {}).get('title') or os.path.basename(file_path)})
+@shared_task
+def process_recording_media_task(
+    recording_id: int,
+    remove_ads: bool = True,
+    keep_no_ads_full: bool = False,
+    split_mode: str = "quarters",
+    part_minutes: float = 30.0,
+    part_count: int = 4,
+    delete_original: bool = False,
+):
+    """Celery task to split and/or remove commercials, optionally deleting the source once done."""
+    from apps.channels.dvr_split import process_recording_media
 
-    try:
-        comskip_mode = CoreSettings.get_dvr_comskip_mode()
-        hw_flag = _comskip_hw_accel_flag(CoreSettings.get_dvr_comskip_hw_accel())
-        cmd = [comskip_bin, "--threads=1", "--output", os.path.dirname(file_path)]
-        if hw_flag:
-            cmd.insert(1, hw_flag)
-        # Prefer user-specified INI, fall back to known defaults
-        ini_candidates = []
-        try:
-            custom_ini = CoreSettings.get_dvr_comskip_custom_path()
-            if custom_ini:
-                ini_candidates.append(custom_ini)
-        except Exception as ini_err:
-            logger.debug(f"Unable to load custom comskip.ini path: {ini_err}")
-        ini_candidates.extend(["/etc/comskip/comskip.ini", "/app/docker/comskip.ini"])
-        selected_ini = None
-        for ini_path in ini_candidates:
-            if ini_path and os.path.exists(ini_path):
-                selected_ini = ini_path
-                cmd.extend([f"--ini={ini_path}"])
-                break
-        cmd.append(file_path)
-        result = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        # comskip exit codes: 0 = commercials found, 1 = no commercials detected.
-        # Negative codes indicate killed by signal; anything else is a real error.
-        if result.returncode == 1:
-            # No commercials detected — not an error.
-            cp["comskip"] = {"status": "completed", "skipped": True}
-            if selected_ini:
-                cp["comskip"]["ini_path"] = selected_ini
-            _persist_custom_properties()
-            _ws('skipped', {"reason": "no_commercials_detected"})
-            return "no_commercials"
-        elif result.returncode != 0:
-            stderr_tail = (result.stderr or "").strip().splitlines()
-            stderr_tail = stderr_tail[-5:] if stderr_tail else []
-            detail = {
-                "status": "error",
-                "reason": "comskip_failed",
-                "returncode": result.returncode,
-            }
-            if result.returncode < 0:
-                try:
-                    detail["signal"] = signal.Signals(-result.returncode).name
-                except Exception:
-                    detail["signal"] = f"signal_{-result.returncode}"
-            if stderr_tail:
-                detail["stderr"] = "\n".join(stderr_tail)
-            if selected_ini:
-                detail["ini_path"] = selected_ini
-            cp["comskip"] = detail
-            _persist_custom_properties()
-            logger.warning(
-                "Comskip failed for recording %s: returncode=%s cmd=%s stderr=%s",
-                recording_id,
-                result.returncode,
-                cmd,
-                "\n".join(stderr_tail) if stderr_tail else "",
-            )
-            _ws('error', {"reason": "comskip_failed", "returncode": result.returncode})
-            return "comskip_failed"
-    except Exception as e:
-        cp["comskip"] = {"status": "error", "reason": f"comskip_failed: {e}"}
-        _persist_custom_properties()
-        _ws('error', {"reason": str(e)})
-        return "comskip_failed"
-
-    if not os.path.exists(edl_path):
-        cp["comskip"] = {"status": "error", "reason": "edl_not_found"}
-        _persist_custom_properties()
-        _ws('error', {"reason": "edl_not_found"})
-        return "no_edl"
-
-    # Duration via ffprobe
-    def _ffprobe_duration(path):
-        try:
-            p = subprocess.run([
-                "ffprobe", "-v", "error", "-show_entries", "format=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1", path
-            ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True)
-            return float(p.stdout.strip())
-        except Exception:
-            return None
-
-    duration = _ffprobe_duration(file_path)
-    if duration is None:
-        cp["comskip"] = {"status": "error", "reason": "duration_unknown"}
-        _persist_custom_properties()
-        _ws('error', {"reason": "duration_unknown"})
-        return "no_duration"
-
-    commercials = []
-    try:
-        with open(edl_path, "r") as f:
-            for line in f:
-                parts = line.strip().split()
-                if len(parts) >= 2:
-                    try:
-                        s = float(parts[0]); e = float(parts[1])
-                        commercials.append((max(0.0, s), min(duration, e)))
-                    except Exception:
-                        pass
-    except Exception:
-        pass
-
-    commercials.sort()
-    keep = []
-    cur = 0.0
-    for s, e in commercials:
-        if s > cur:
-            keep.append((cur, max(cur, s)))
-        cur = max(cur, e)
-    if cur < duration:
-        keep.append((cur, duration))
-
-    if not commercials or sum((e - s) for s, e in commercials) <= 0.5:
-        cp["comskip"] = {
-            "status": "completed",
-            "skipped": True,
-            "edl": os.path.basename(edl_path),
-        }
-        if selected_ini:
-            cp["comskip"]["ini_path"] = selected_ini
-        _persist_custom_properties()
-        _ws('skipped', {"reason": "no_commercials", "commercials": 0})
-        return "no_commercials"
-
-    if comskip_mode == "mark":
-        cp["comskip"] = {
-            "status": "completed",
-            "mode": "mark",
-            "edl": os.path.basename(edl_path),
-            "commercials": len(commercials),
-        }
-        if selected_ini:
-            cp["comskip"]["ini_path"] = selected_ini
-        _persist_custom_properties()
-        _ws('completed', {"commercials": len(commercials), "mode": "mark"})
-        return "ok"
-
-    workdir = os.path.dirname(file_path)
-    parts = []
-    try:
-        for idx, (s, e) in enumerate(keep):
-            seg = os.path.join(workdir, f"segment_{idx:03d}.mkv")
-            dur = max(0.0, e - s)
-            if dur <= 0.01:
-                continue
-            subprocess.run([
-                "ffmpeg", "-y", "-ss", f"{s:.3f}", "-i", file_path, "-t", f"{dur:.3f}",
-                "-c", "copy", "-avoid_negative_ts", "1", seg
-            ], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            parts.append(seg)
-
-        if not parts:
-            raise RuntimeError("no_parts")
-
-        list_path = os.path.join(workdir, "concat_list.txt")
-        with open(list_path, "w") as lf:
-            for pth in parts:
-                escaped = pth.replace("'", "'\\''")
-                lf.write(f"file '{escaped}'\n")
-
-        output_path = os.path.join(workdir, f"{os.path.splitext(os.path.basename(file_path))[0]}.cut.mkv")
-        subprocess.run([
-            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", list_path, "-c", "copy", output_path
-        ], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-        try:
-            os.replace(output_path, file_path)
-        except Exception:
-            shutil.copy(output_path, file_path)
-
-        try:
-            os.remove(list_path)
-        except Exception:
-            pass
-        for pth in parts:
-            try: os.remove(pth)
-            except Exception: pass
-        try:
-            os.remove(edl_path)
-        except Exception:
-            pass
-
-        cp["comskip"] = {
-            "status": "completed",
-            "edl": os.path.basename(edl_path),
-            "segments_kept": len(parts),
-            "commercials": len(commercials),
-        }
-        if selected_ini:
-            cp["comskip"]["ini_path"] = selected_ini
-        _persist_custom_properties()
-        _ws('completed', {"commercials": len(commercials), "segments_kept": len(parts)})
-        return "ok"
-    except Exception as e:
-        cp["comskip"] = {"status": "error", "reason": str(e)}
-        _persist_custom_properties()
-        _ws('error', {"reason": str(e)})
-        return f"error:{e}"
+    return process_recording_media(
+        recording_id,
+        remove_ads=remove_ads,
+        keep_no_ads_full=keep_no_ads_full,
+        split_mode=split_mode,
+        part_minutes=part_minutes,
+        part_count=part_count,
+        delete_original=delete_original,
+        ws_event_type="recording_process_status",
+        respect_comskip_mark_mode=False,
+    )
 def _resolve_poster_for_program(channel_name, program, channel_logo_id=None):
     """Resolve poster URL and/or Logo id for a recording program.
 

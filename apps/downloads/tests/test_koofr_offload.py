@@ -87,9 +87,29 @@ class ListTests(OffloadMixin, TestCase):
         self.recording(status="recording")
         self.recording(remux_success=False)
         self.recording(ended_minutes_ago=2)
+        self.recording(processing_job={"status": "running"})
         self.recording(file_path=str(self.recordings / "koofr" / "TV_Shows" / "b.mkv"))
         self.recording(file_path="/etc/passwd")
         self.assertEqual(self.listed(), [])
+
+    def test_derived_clips_are_listed_when_not_in_koofr(self):
+        rec = self.recording(
+            file_path=str(self.recordings / "koofr" / "TV_Shows" / "Match" / "a.mkv"),
+            derived_clips=[
+                {
+                    "id": "q1",
+                    "file_path": str(self.recordings / "TV_Shows" / "Match" / "a (Q1).mkv"),
+                },
+                {
+                    "id": "q2",
+                    "file_path": str(self.recordings / "koofr" / "TV_Shows" / "Match" / "a (Q2).mkv"),
+                },
+            ],
+        )
+        self.assertEqual(
+            self.listed(),
+            [f"OFFLOAD\tclip\t{rec.id}:q1\tTV_Shows/Match/a (Q1).mkv"],
+        )
 
     def test_recording_waits_for_commercial_removal(self):
         CoreSettings.objects.update_or_create(
@@ -131,6 +151,21 @@ class MovedTests(OffloadMixin, TestCase):
         rec.refresh_from_db()
         self.assertEqual(rec.custom_properties["file_path"], str(target))
         self.assertEqual(rec.custom_properties["status"], "completed")
+
+    def test_clip_points_to_the_koofr_file(self):
+        rec = self.recording(
+            derived_clips=[
+                {
+                    "id": "q1",
+                    "label": "Q1",
+                    "file_path": str(self.recordings / "TV_Shows" / "Match" / "a (Q1).mkv"),
+                }
+            ]
+        )
+        target = self.put(self.recordings, "TV_Shows/Match/a (Q1).mkv")
+        self.moved("clip", f"{rec.id}:q1")
+        rec.refresh_from_db()
+        self.assertEqual(rec.custom_properties["derived_clips"][0]["file_path"], str(target))
 
     def test_path_is_kept_when_the_koofr_file_is_missing(self):
         row = self.download()

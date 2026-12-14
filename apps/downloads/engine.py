@@ -24,6 +24,14 @@ class DownloadCancelled(Exception):
     pass
 
 
+class DownloadPreempted(Exception):
+    """Transfer paused cleanly so a higher-priority DVR or playback can use the slot."""
+
+    def __init__(self, message="En pause : session requise par un autre flux"):
+        super().__init__(message)
+        self.message = message
+
+
 def fetch(
     url, headers, part_path, on_progress, session=requests, expected_total=None
 ) -> int:

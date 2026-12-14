@@ -856,6 +856,11 @@ class RecordingSerializer(serializers.ModelSerializer):
             "file_name",
             "file_url",
             "output_file_url",
+            "derived_clips",
+            "processing_job",
+            "detected_breaks",
+            "original_deleted",
+            "original_deleted_at",
         }
     )
 
@@ -904,9 +909,14 @@ class RecordingSerializer(serializers.ModelSerializer):
             data["end_time"] = end_time
 
         # If this is an EPG-based recording (program provided), apply global pre/post offsets
+        # unless the caller already resolved conflict-adjusted boundaries.
         try:
             cp = data.get("custom_properties") or {}
-            is_epg_based = isinstance(cp, dict) and isinstance(cp.get("program"), (dict,))
+            is_epg_based = (
+                isinstance(cp, dict)
+                and isinstance(cp.get("program"), (dict,))
+                and not bool(cp.get("conflict_adjusted"))
+            )
         except Exception:
             is_epg_based = False
 

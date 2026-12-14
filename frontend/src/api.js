@@ -3299,6 +3299,30 @@ export default class API {
     }
   }
 
+  static async checkRecordingConflicts(values) {
+    try {
+      return await request(`${host}/api/channels/recordings/check-conflicts/`, {
+        method: 'POST',
+        body: values,
+      });
+    } catch (e) {
+      console.warn('Failed to check recording conflicts', e);
+      return null;
+    }
+  }
+
+  static async checkPlaybackConflict(values) {
+    try {
+      return await request(`${host}/api/channels/recordings/playback-check/`, {
+        method: 'POST',
+        body: values,
+      });
+    } catch (e) {
+      console.warn('Failed to check playback conflicts', e);
+      return null;
+    }
+  }
+
   static async updateRecording(id, values) {
     try {
       const response = await request(`${host}/api/channels/recordings/${id}/`, {
@@ -3458,6 +3482,36 @@ export default class API {
       return resp;
     } catch (e) {
       errorNotification('Failed to run comskip', e);
+      throw e;
+    }
+  }
+
+  static async processRecording(recordingId, options) {
+    try {
+      return await request(
+        `${host}/api/channels/recordings/${recordingId}/process/`,
+        {
+          method: 'POST',
+          body: JSON.stringify(options),
+          headers: { 'Content-Type': 'application/json' },
+        }
+      );
+    } catch (e) {
+      errorNotification('Failed to start video processing', e);
+      throw e;
+    }
+  }
+
+  static async deleteRecordingClip(recordingId, clipId) {
+    try {
+      return await request(
+        `${host}/api/channels/recordings/${recordingId}/clips/${encodeURIComponent(clipId)}/`,
+        {
+          method: 'DELETE',
+        }
+      );
+    } catch (e) {
+      errorNotification('Failed to delete clip', e);
       throw e;
     }
   }
