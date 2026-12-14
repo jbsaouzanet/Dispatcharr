@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Offline downloads for movies and series episodes.** Administrators can select episodes (one, a season or a whole series) or a movie, and download them to `/data/downloads` for offline viewing. Downloads run one at a time, count against the provider connection limit, resume after interruptions, and are listed on a new page.
+
 ## [0.34.1] - 2026-11-17
 
 ### Fixed

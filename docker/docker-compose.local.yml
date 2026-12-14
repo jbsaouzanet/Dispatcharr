@@ -1,0 +1,12 @@
+# Surcharge de docker-compose.aio.yml pour l'image locale :
+#   docker compose -f docker/docker-compose.aio.yml -f docker/docker-compose.local.yml up -d
+services:
+  dispatcharr:
+    image: dispatcharr-local:latest
+    pull_policy: never
+    volumes:
+      - ${HOME}/Movies/Dispatcharr:/data/downloads
+      - ${HOME}/Movies/Dispatcharr-enregistrements:/data/recordings
+      # Vidéos terminées, déplacées là par docker/koofr-sync.sh.
+      - ${HOME}/Koofr/Dispatcharr/Téléchargements:/data/downloads/koofr
+      - ${HOME}/Koofr/Dispatcharr/Enregistrements:/data/recordings/koofr

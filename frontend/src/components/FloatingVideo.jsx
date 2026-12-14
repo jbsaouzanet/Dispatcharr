@@ -493,7 +493,8 @@ export default function FloatingVideo() {
         },
         {
           enableWorker: true,
-          enableStashBuffer: false,
+          enableStashBuffer: true,
+          stashInitialSize: 512 * 1024,
           liveBufferLatencyChasing: false,
           liveSync: false,
           autoCleanupSourceBuffer: true,

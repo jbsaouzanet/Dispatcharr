@@ -23,6 +23,7 @@ import { showNotification } from '../../utils/notificationUtils.js';
 import {
   buildRecurringPayload,
   buildSinglePayload,
+  checkRecordingConflicts,
   createRecording,
   createRecurringRule,
   getChannelsSummary,
@@ -36,6 +37,8 @@ import {
   updateRecording,
 } from '../../utils/forms/RecordingUtils.js';
 import { useDateTimeFormat } from '../../utils/dateTimeUtils.js';
+import { scheduleRecordingWithConflictCheck } from '../../utils/recordingConflicts.js';
+import RecordingConflictModal from './RecordingConflictModal.jsx';
 
 const RecordingModal = ({
   recording = null,
@@ -52,6 +55,7 @@ const RecordingModal = ({
 
   const [mode, setMode] = useState('single');
   const [submitting, setSubmitting] = useState(false);
+  const [conflictState, setConflictState] = useState(null);
 
   const { timeFormat: timeformat, dateYearFormat } = useDateTimeFormat();
 
@@ -134,7 +138,17 @@ const RecordingModal = ({
           autoClose: 2500,
         });
       } else {
-        await createRecording(payload);
+        const result = await scheduleRecordingWithConflictCheck({
+          payload,
+          checkConflicts: checkRecordingConflicts,
+          createRecordingFn: createRecording,
+          onConflict: (conflictData, pendingPayload) => {
+            setConflictState({ conflictData, payload: pendingPayload });
+          },
+        });
+        if (result.conflict) {
+          return;
+        }
         showNotification({
           title: 'Recording scheduled',
           message: 'One-time recording added to DVR queue',
@@ -146,6 +160,30 @@ const RecordingModal = ({
       handleClose();
     } catch (error) {
       console.error('Failed to create recording', error);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleResolveConflict = async (resolution) => {
+    if (!conflictState) return;
+    try {
+      setSubmitting(true);
+      await createRecording({
+        ...conflictState.payload,
+        conflict_resolution: resolution,
+      });
+      setConflictState(null);
+      showNotification({
+        title: 'Recording scheduled',
+        message: 'One-time recording added to DVR queue',
+        color: 'green',
+        autoClose: 2500,
+      });
+      await fetchRecordings();
+      handleClose();
+    } catch (error) {
+      console.error('Failed to resolve recording conflict', error);
     } finally {
       setSubmitting(false);
     }
@@ -344,6 +382,14 @@ const RecordingModal = ({
           </Stack>
         </form>
       </Stack>
+      <RecordingConflictModal
+        opened={!!conflictState}
+        onClose={() => setConflictState(null)}
+        conflictData={conflictState?.conflictData}
+        programTitle={channel?.name || 'Enregistrement programmé'}
+        onResolve={handleResolveConflict}
+        submitting={submitting}
+      />
     </Modal>
   );
 };

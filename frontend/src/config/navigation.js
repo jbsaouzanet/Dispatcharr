@@ -12,6 +12,7 @@ import {
   Webhook,
   MonitorCog,
   ScrollText,
+  Download,
 } from 'lucide-react';
 
 // Shared by the top-level `settings` entry and the nested entry under
@@ -35,6 +36,13 @@ export const NAV_ITEMS = {
     label: 'VODs',
     icon: Video,
     path: '/vods',
+    adminOnly: true,
+  },
+  downloads: {
+    id: 'downloads',
+    label: 'Téléchargements',
+    icon: Download,
+    path: '/downloads',
     adminOnly: true,
   },
   sources: {
@@ -102,6 +110,7 @@ export const NAV_ITEMS = {
 export const DEFAULT_ADMIN_ORDER = [
   'channels',
   'vods',
+  'downloads',
   'sources',
   'guide',
   'dvr',

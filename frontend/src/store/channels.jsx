@@ -682,6 +682,32 @@ const useChannelsStore = create((set, get) => ({
       return {};
     }),
 
+  updateRecordingProgress: (id, patch) =>
+    set((state) => {
+      const target = String(id);
+      const current = state.recordings;
+      if (!Array.isArray(current)) return {};
+      let changed = false;
+      const next = current.map((rec) => {
+        if (String(rec?.id) !== target) return rec;
+        changed = true;
+        const cp = rec.custom_properties || {};
+        return {
+          ...rec,
+          custom_properties: {
+            ...cp,
+            ...(patch.processing_job !== undefined
+              ? { processing_job: patch.processing_job }
+              : {}),
+            ...(patch.comskip !== undefined
+              ? { comskip: { ...(cp.comskip || {}), ...patch.comskip } }
+              : {}),
+          },
+        };
+      });
+      return changed ? { recordings: next } : {};
+    }),
+
   // Add helper methods for validation
   canEditChannelGroup: (groupIdOrGroup) => {
     const groupId =

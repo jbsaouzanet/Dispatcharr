@@ -60,6 +60,19 @@ urlpatterns = [
         ),
         name='recording-hls',
     ),
+    path(
+        'recordings/<int:pk>/clips/<str:clip_id>/file/',
+        RecordingViewSet.as_view(
+            {'get': 'clip_file'},
+            authentication_classes=RECORDING_PLAYBACK_AUTHENTICATORS,
+        ),
+        name='recording-clip-file',
+    ),
+    path(
+        'recordings/<int:pk>/clips/<str:clip_id>/',
+        RecordingViewSet.as_view({'delete': 'delete_clip'}),
+        name='recording-clip-delete',
+    ),
     path('dvr/comskip-config/', ComskipConfigAPIView.as_view(), name='comskip_config'),
     # Some clients strip trailing slashes from artwork URLs. Serve the same
     # view directly (no redirect) so logo fetches still return an image.

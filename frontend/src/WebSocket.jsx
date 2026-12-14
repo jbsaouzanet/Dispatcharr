@@ -15,6 +15,7 @@ import API from './api';
 import useSettingsStore from './store/settings';
 import useAuthStore from './store/auth';
 import useUsersStore from './store/users';
+import useVideoStore from './store/useVideoStore';
 import { refreshAfterPluginAction, usePluginStore } from './store/plugins.jsx';
 import { computeBackoffDelay } from './utils/backoff';
 import { WebsocketContext } from './WebSocketContext';
@@ -215,11 +216,50 @@ export const WebsocketProvider = ({ children }) => {
               const id = `comskip-${rid}`;
               const status = parsedEvent.data.status;
               const title = parsedEvent.data.title || 'Recording';
+              const percent = parsedEvent.data.percent;
+              const detail = parsedEvent.data.detail;
+              const stage = parsedEvent.data.stage;
               if (status === 'started') {
+                useChannelsStore.getState().updateRecordingProgress?.(rid, {
+                  processing_job: {
+                    status: 'running',
+                    task: 'comskip',
+                    stage: stage || 'probing',
+                    percent: 0,
+                    detail: detail || 'Preparing...',
+                  },
+                  comskip: { status: 'running', progress: 0 },
+                });
                 notifications.show({
                   id,
-                  title: 'Removing commercials',
+                  title: 'Removing commercials (0%)',
                   message: `Processing ${title}...`,
+                  color: 'blue.5',
+                  autoClose: false,
+                  withCloseButton: false,
+                  loading: true,
+                });
+              } else if (status === 'progress') {
+                const pct = Number.isFinite(Number(percent))
+                  ? Math.max(0, Math.min(100, Math.round(Number(percent))))
+                  : null;
+                useChannelsStore.getState().updateRecordingProgress?.(rid, {
+                  processing_job: {
+                    status: 'running',
+                    task: 'comskip',
+                    stage: stage || 'analyzing_ads',
+                    percent: pct ?? 0,
+                    detail: detail || '',
+                  },
+                  comskip: { status: 'running', progress: pct ?? 0, stage, detail },
+                });
+                notifications.update({
+                  id,
+                  title:
+                    pct !== null
+                      ? `Removing commercials (${pct}%)`
+                      : 'Removing commercials',
+                  message: detail ? `${title}: ${detail}` : `Processing ${title}...`,
                   color: 'blue.5',
                   autoClose: false,
                   withCloseButton: false,
@@ -228,8 +268,8 @@ export const WebsocketProvider = ({ children }) => {
               } else if (status === 'completed') {
                 notifications.update({
                   id,
-                  title: 'Commercials removed',
-                  message: `${title}: kept ${parsedEvent.data.segments_kept} segments`,
+                  title: 'Commercials removed (100%)',
+                  message: `${title}: saved commercial-free copy (original kept)`,
                   color: 'green.5',
                   loading: false,
                   autoClose: 4000,
@@ -258,6 +298,95 @@ export const WebsocketProvider = ({ children }) => {
                 notifications.update({
                   id,
                   title: 'Comskip failed',
+                  message: parsedEvent.data.reason || 'Unknown error',
+                  color: 'red',
+                  loading: false,
+                  autoClose: 6000,
+                });
+                scheduleRecordingFetch();
+              }
+              break;
+            }
+            case 'recording_process_status': {
+              const rid = parsedEvent.data.recording_id;
+              const id = `rec-process-${rid}`;
+              const status = parsedEvent.data.status;
+              const title = parsedEvent.data.title || 'Recording';
+              const percent = parsedEvent.data.percent;
+              const detail = parsedEvent.data.detail;
+              const stage = parsedEvent.data.stage;
+              const splitMode = parsedEvent.data.split_mode;
+              if (status === 'started') {
+                useChannelsStore.getState().updateRecordingProgress?.(rid, {
+                  processing_job: {
+                    status: 'running',
+                    task: 'split',
+                    stage: stage || 'probing',
+                    percent: 0,
+                    detail: detail || 'Preparing...',
+                    split_mode: splitMode,
+                  },
+                });
+                notifications.show({
+                  id,
+                  title: 'Processing recording (0%)',
+                  message: `Preparing ${title}...`,
+                  color: 'indigo.5',
+                  autoClose: false,
+                  withCloseButton: false,
+                  loading: true,
+                });
+              } else if (status === 'progress') {
+                const pct = Number.isFinite(Number(percent))
+                  ? Math.max(0, Math.min(100, Math.round(Number(percent))))
+                  : 0;
+                useChannelsStore.getState().updateRecordingProgress?.(rid, {
+                  processing_job: {
+                    status: 'running',
+                    task: 'split',
+                    stage: stage || 'cutting',
+                    percent: pct,
+                    detail: detail || '',
+                    split_mode: splitMode,
+                  },
+                });
+                notifications.update({
+                  id,
+                  title: `Processing recording (${pct}%)`,
+                  message: detail ? `${title}: ${detail}` : `Processing ${title}...`,
+                  color: 'indigo.5',
+                  autoClose: false,
+                  withCloseButton: false,
+                  loading: true,
+                });
+              } else if (status === 'completed') {
+                const count = parsedEvent.data.clips_created || 0;
+                const origSuffix = parsedEvent.data.original_deleted
+                  ? 'original deleted'
+                  : 'original kept';
+                notifications.update({
+                  id,
+                  title: 'Recording processed (100%)',
+                  message: `${title}: created ${count} clip${count === 1 ? '' : 's'} (${origSuffix})`,
+                  color: 'green.5',
+                  loading: false,
+                  autoClose: 4000,
+                });
+                scheduleRecordingFetch();
+              } else if (status === 'skipped') {
+                notifications.update({
+                  id,
+                  title: 'Video processing skipped',
+                  message: parsedEvent.data.reason || 'Nothing to process',
+                  color: 'teal',
+                  loading: false,
+                  autoClose: 3000,
+                });
+                scheduleRecordingFetch();
+              } else if (status === 'error') {
+                notifications.update({
+                  id,
+                  title: 'Video processing failed',
                   message: parsedEvent.data.reason || 'Unknown error',
                   color: 'red',
                   loading: false,
@@ -639,6 +768,15 @@ export const WebsocketProvider = ({ children }) => {
 
             case 'recording_extended':
               scheduleRecordingFetch();
+              break;
+
+            case 'stream_preempted_for_recording':
+              notifications.show({
+                title: 'Lecture interrompue pour l’enregistrement',
+                message: `La session unique a été libérée pour démarrer l’enregistrement sur ${parsedEvent.data.channel_name || 'la chaîne'}.`,
+                color: 'orange',
+              });
+              useVideoStore.getState().hideVideo();
               break;
 
             case 'recording_cancelled':

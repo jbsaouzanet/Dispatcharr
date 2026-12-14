@@ -71,6 +71,73 @@ export const runComSkip = async (recording) => {
   await API.runComskip(recording.id);
 };
 
+export const processRecording = async (recording, options) => {
+  return await API.processRecording(recording.id, options);
+};
+
+export const deleteRecordingClip = async (recordingId, clipId) => {
+  return await API.deleteRecordingClip(recordingId, clipId);
+};
+
+export const getClipUrl = (clip, env_mode) => {
+  let fileUrl = clip?.file_url;
+  if (fileUrl && env_mode === 'dev' && fileUrl.startsWith('/')) {
+    fileUrl = `${window.location.protocol}//${window.location.hostname}:5656${fileUrl}`;
+  }
+  return fileUrl;
+};
+
+export const formatClipDuration = (seconds) => {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  if (hrs > 0) {
+    return `${hrs}h ${String(mins).padStart(2, '0')}m`;
+  }
+  if (mins > 0) {
+    return `${mins}m ${String(secs).padStart(2, '0')}s`;
+  }
+  return `${secs}s`;
+};
+
+export const formatClipSize = (bytes) => {
+  const b = Number(bytes) || 0;
+  if (b <= 0) return '';
+  if (b >= 1024 * 1024 * 1024) {
+    return `${(b / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  return `${Math.round(b / (1024 * 1024))} MB`;
+};
+
+export const getRecordingProgressInfo = (customProps) => {
+  const job = customProps?.processing_job;
+  const comskip = customProps?.comskip;
+  const jobRunning = job && job.status === 'running';
+  const comskipRunning = comskip && comskip.status === 'running';
+  if (!jobRunning && !comskipRunning) return null;
+
+  const percentRaw = jobRunning ? job.percent : comskip.progress;
+  const percent = Number.isFinite(Number(percentRaw))
+    ? Math.max(0, Math.min(100, Math.round(Number(percentRaw))))
+    : 0;
+  const stage = (jobRunning ? job.stage : comskip.stage) || 'processing';
+  const detail = (jobRunning ? job.detail : comskip.detail) || '';
+  const stageLabels = {
+    probing: 'Preparing video',
+    analyzing_ads: 'Analyzing commercials',
+    detecting_breaks: 'Detecting halftime & breaks',
+    cutting: 'Cutting segments',
+    merging: 'Merging segments',
+    processing: 'Processing',
+  };
+  return {
+    percent,
+    stage,
+    label: detail || stageLabels[stage] || 'Processing',
+  };
+};
+
 export const deleteRecordingById = async (recordingId) => {
   await API.deleteRecording(recordingId);
 };

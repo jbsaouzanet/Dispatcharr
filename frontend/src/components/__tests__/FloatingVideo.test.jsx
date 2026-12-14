@@ -202,7 +202,8 @@ describe('FloatingVideo', () => {
         }),
         expect.objectContaining({
           enableWorker: true,
-          enableStashBuffer: false,
+          enableStashBuffer: true,
+          stashInitialSize: 512 * 1024,
         })
       );
     });

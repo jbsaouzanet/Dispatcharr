@@ -53,6 +53,9 @@ export const updateRecording = (id, data) => {
 export const createRecording = (data) => {
   return API.createRecording(data);
 };
+export const checkRecordingConflicts = (data) => {
+  return API.checkRecordingConflicts(data);
+};
 export const createRecurringRule = (data) => {
   return API.createRecurringRule(data);
 };

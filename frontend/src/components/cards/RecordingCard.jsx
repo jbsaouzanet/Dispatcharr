@@ -21,19 +21,23 @@ import {
   Image,
   Menu,
   Modal,
+  Progress,
   Stack,
   Text,
   Tooltip,
 } from '@mantine/core';
-import { AlertTriangle, Plus, Square, SquareX } from 'lucide-react';
+import { AlertTriangle, Plus, Scissors, Square, SquareX } from 'lucide-react';
 import defaultLogo from '../../images/logo.png';
 import RecordingSynopsis from '../RecordingSynopsis';
+import RecordingSplitModal from '../forms/RecordingSplitModal.jsx';
 import {
   deleteRecordingById,
   deleteSeriesAndRule,
   extendRecordingById,
   getChannelLogoUrl,
+  getClipUrl,
   getPosterUrl,
+  getRecordingProgressInfo,
   getRecordingUrl,
   getSeasonLabel,
   getSeriesInfo,
@@ -42,6 +46,11 @@ import {
   runComSkip,
   stopRecordingById,
 } from './../../utils/cards/RecordingCardUtils.js';
+import {
+  isOnHost,
+  openFolder,
+  recordingFolderUrl,
+} from '../../utils/hostFolder';
 
 const areRecordingPropsEqual = (prev, next) => {
   const pr = prev.recording;
@@ -60,8 +69,15 @@ const areRecordingPropsEqual = (prev, next) => {
     pcp.poster_logo_id === ncp.poster_logo_id &&
     pcp.poster_url === ncp.poster_url &&
     pcp.file_url === ncp.file_url &&
+    pcp.file_path === ncp.file_path &&
     pcp.output_file_url === ncp.output_file_url &&
     pcp.comskip?.status === ncp.comskip?.status &&
+    pcp.comskip?.progress === ncp.comskip?.progress &&
+    pcp.processing_job?.status === ncp.processing_job?.status &&
+    pcp.processing_job?.percent === ncp.processing_job?.percent &&
+    pcp.processing_job?.stage === ncp.processing_job?.stage &&
+    (pcp.derived_clips?.length || 0) === (ncp.derived_clips?.length || 0) &&
+    pcp.original_deleted === ncp.original_deleted &&
     pcp.program?.title === ncp.program?.title &&
     prev.channel?.id === next.channel?.id &&
     prev.canManage === next.canManage
@@ -128,6 +144,15 @@ const RecordingCard = ({
   };
 
   const handleWatchRecording = () => {
+    if (originalDeleted && firstClip?.file_url) {
+      const clipUrl = getClipUrl?.(firstClip, env_mode) || firstClip.file_url;
+      if (!clipUrl) return;
+      showVideo(clipUrl, 'vod', {
+        name: `${recordingName} (${firstClip.label || 'Clip'})`,
+        logo: { url: posterUrl },
+      });
+      return;
+    }
     // Only enable if backend provides a playable file URL in custom properties
     const fileUrl = getRecordingUrl(customProps, env_mode);
     if (!fileUrl) return;
@@ -178,7 +203,26 @@ const RecordingCard = ({
   const [cancelOpen, setCancelOpen] = React.useState(false);
   const [stopConfirmOpen, setStopConfirmOpen] = React.useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = React.useState(false);
+  const [splitOpen, setSplitOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
+
+  const progressInfo = getRecordingProgressInfo?.(customProps) || null;
+  const isProcessing = Boolean(progressInfo);
+  const derivedClips = Array.isArray(customProps?.derived_clips)
+    ? customProps.derived_clips
+    : [];
+  const originalDeleted = Boolean(customProps?.original_deleted);
+  const firstClip = derivedClips[0] || null;
+  const isFinishedStatus =
+    customProps?.status === 'completed' ||
+    customProps?.status === 'stopped' ||
+    customProps?.status === 'interrupted';
+  const hasPlayableFile =
+    !originalDeleted &&
+    Boolean(customProps?.file_url || customProps?.output_file_url);
+  const canWatchAny =
+    Boolean(customProps?.file_url || customProps?.output_file_url) ||
+    Boolean(originalDeleted && firstClip?.file_url);
 
   const handleStopClick = (e) => {
     e.stopPropagation();
@@ -285,10 +329,12 @@ const RecordingCard = ({
     return (
       <Tooltip
         label={
-          customProps.file_url || customProps.output_file_url
+          canWatchAny
             ? isInProgress
               ? 'Watch in progress recording'
-              : 'Watch recording'
+              : originalDeleted && firstClip
+                ? `Watch ${firstClip.label || 'first clip'}`
+                : 'Watch recording'
             : 'Recording playback not available yet'
         }
       >
@@ -299,11 +345,30 @@ const RecordingCard = ({
             e.stopPropagation();
             handleWatchRecording();
           }}
-          disabled={!(customProps.file_url || customProps.output_file_url)}
+          disabled={!canWatchAny}
         >
           Watch
         </Button>
       </Tooltip>
+    );
+  };
+
+  const folder =
+    isOnHost() &&
+    recordingFolderUrl(customProps.file_path || firstClip?.file_path);
+
+  const OpenFolder = () => {
+    return (
+      <Button
+        size="xs"
+        variant="default"
+        onClick={(e) => {
+          e.stopPropagation?.();
+          openFolder(folder);
+        }}
+      >
+        Open folder
+      </Button>
     );
   };
 
@@ -348,17 +413,28 @@ const RecordingCard = ({
           {isInterrupted && <AlertTriangle size={16} color="#ffa94d" />}
           <Stack gap={2} flex={1} miw={0}>
             <Group gap={8} wrap="nowrap">
-              <Text fw={600} lineClamp={1} title={recordingName}>
+              <Text fw={600} lineClamp={1} title={recordingName} style={{ minWidth: 0 }}>
                 {recordingName}
               </Text>
               {isSeriesGroup && (
-                <Badge color="teal" variant="filled">
+                <Badge color="teal" variant="filled" style={{ flexShrink: 0 }}>
                   Series
                 </Badge>
               )}
               {isRecurringRule && (
-                <Badge color="blue" variant="light">
+                <Badge color="blue" variant="light" style={{ flexShrink: 0 }}>
                   Recurring
+                </Badge>
+              )}
+              {derivedClips.length > 0 && (
+                <Badge color="indigo" variant="light" style={{ flexShrink: 0 }}>
+                  {derivedClips.length}{' '}
+                  {derivedClips.length === 1 ? 'clip' : 'clips'}
+                </Badge>
+              )}
+              {originalDeleted && (
+                <Badge color="gray" variant="outline" style={{ flexShrink: 0 }}>
+                  Original deleted
                 </Badge>
               )}
             </Group>
@@ -441,7 +517,7 @@ const RecordingCard = ({
           alt={recordingName}
           fallbackSrc={getChannelLogoUrl(channel) || defaultLogo}
         />
-        <Stack gap={6} flex={1} style={{ alignSelf: 'stretch' }}>
+        <Stack gap={6} flex={1} miw={0} style={{ alignSelf: 'stretch' }}>
           {subTitle && (
             <Group justify="space-between">
               <Text size="sm" c="dimmed">
@@ -494,26 +570,65 @@ const RecordingCard = ({
             </Text>
           )}
 
+          {progressInfo && (
+            <Stack gap={4}>
+              <Group justify="space-between">
+                <Text size="xs" c="blue.3" lineClamp={1}>
+                  {progressInfo.label}
+                </Text>
+                <Text size="xs" fw={600} c="blue.3">
+                  {progressInfo.percent}%
+                </Text>
+              </Group>
+              <Progress
+                value={progressInfo.percent}
+                size="xs"
+                color="indigo"
+                animated
+              />
+            </Stack>
+          )}
+
           <Group
             justify="flex-end"
-            gap="xs"
+            gap={6}
             pt={4}
             style={{ marginTop: 'auto' }}
           >
             {isInProgress && <WatchLive />}
 
             {!isUpcoming && <WatchRecording />}
+            {!isUpcoming && folder && <OpenFolder />}
             {canManage &&
               !isUpcoming &&
-              (customProps?.status === 'completed' ||
-                customProps?.status === 'stopped' ||
-                customProps?.status === 'interrupted') &&
+              !isSeriesGroup &&
+              isFinishedStatus &&
+              hasPlayableFile && (
+                <Button
+                  size="xs"
+                  variant="light"
+                  color="indigo"
+                  leftSection={<Scissors size={12} />}
+                  disabled={isProcessing}
+                  onClick={(e) => {
+                    e?.stopPropagation?.();
+                    setSplitOpen(true);
+                  }}
+                >
+                  Split Video
+                </Button>
+              )}
+            {canManage &&
+              !isUpcoming &&
+              !originalDeleted &&
+              isFinishedStatus &&
               (!customProps?.comskip ||
                 customProps?.comskip?.status !== 'completed') && (
                 <Button
                   size="xs"
                   variant="light"
                   color="teal"
+                  disabled={isProcessing}
                   onClick={handleRunComskip}
                 >
                   Remove commercials
@@ -535,9 +650,16 @@ const RecordingCard = ({
     </Card>
   );
 
-  // Confirmation modals for stop and cancel/delete
+  // Confirmation modals for stop, cancel/delete, and split
   const ConfirmModals = (
     <>
+      {splitOpen && (
+        <RecordingSplitModal
+          opened={splitOpen}
+          onClose={() => setSplitOpen(false)}
+          recording={recording}
+        />
+      )}
       <Modal
         opened={stopConfirmOpen}
         onClose={() => setStopConfirmOpen(false)}

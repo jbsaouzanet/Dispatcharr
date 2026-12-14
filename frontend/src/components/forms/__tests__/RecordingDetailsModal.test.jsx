@@ -24,8 +24,19 @@ vi.mock('../../../utils/notificationUtils.js', () => ({
 
 vi.mock('../../../utils/cards/RecordingCardUtils.js', () => ({
   deleteRecordingById: vi.fn(),
+  deleteRecordingClip: vi.fn(),
+  formatClipDuration: vi.fn((s) => `${Math.round(s)}s`),
+  formatClipSize: vi.fn((b) => `${Math.round(b / (1024 * 1024))} MB`),
   getChannelLogoUrl: vi.fn(),
+  getClipUrl: vi.fn((c) => c?.file_url),
   getPosterUrl: vi.fn(),
+  getRecordingProgressInfo: vi.fn((cp) => {
+    const job = cp?.processing_job;
+    if (job?.status === 'running') {
+      return { percent: job.percent ?? 0, stage: job.stage || 'processing', label: job.detail || 'Processing' };
+    }
+    return null;
+  }),
   getRecordingUrl: vi.fn(),
   getSeasonLabel: vi.fn(),
   getShowVideoUrl: vi.fn(),
@@ -48,7 +59,18 @@ vi.mock('lucide-react', () => ({
   Check: () => <svg data-testid="icon-check" />,
   Pencil: () => <svg data-testid="icon-pencil" />,
   RefreshCcw: () => <svg data-testid="icon-refresh" />,
+  Scissors: () => <svg data-testid="icon-scissors" />,
+  Trash2: () => <svg data-testid="icon-trash" />,
   X: () => <svg data-testid="icon-x" />,
+}));
+
+vi.mock('../RecordingSplitModal.jsx', () => ({
+  default: ({ opened, onClose }) =>
+    opened ? (
+      <div data-testid="split-modal">
+        <button onClick={onClose}>Close Split</button>
+      </div>
+    ) : null,
 }));
 
 // ── @mantine/core ──────────────────────────────────────────────────────────────
@@ -95,6 +117,9 @@ vi.mock('@mantine/core', () => ({
         {children}
       </div>
     ) : null,
+  Progress: ({ value }) => (
+    <div data-testid="progress-bar" data-value={value} />
+  ),
   Stack: ({ children }) => <div>{children}</div>,
   Text: ({ children, size, c, fw, style }) => (
     <span data-size={size} data-color={c} data-fw={fw} style={style}>
@@ -817,6 +842,100 @@ describe('RecordingDetailsModal', () => {
         <RecordingDetailsModal {...defaultProps()} recording={newRecording} />
       );
       expect(screen.getByText(/Test Show/i)).toBeInTheDocument();
+    });
+  });
+
+  describe('processed clips and split video', () => {
+    it('renders Processed Clips section and plays a clip on Watch click', () => {
+      const rec = makeRecording({
+        custom_properties: {
+          ...makeRecording().custom_properties,
+          derived_clips: [
+            {
+              id: 'clip-q1',
+              label: 'Q1',
+              kind: 'quarter',
+              file_url: '/api/channels/recordings/rec-1/clips/clip-q1/file/',
+              duration_sec: 1800,
+              size_bytes: 500 * 1024 * 1024,
+              ads_removed: true,
+              boundary_source: 'comskip_break',
+            },
+          ],
+        },
+      });
+      setupMocks({ recording: rec });
+      render(<RecordingDetailsModal {...defaultProps()} recording={rec} />);
+
+      expect(screen.getByText('Processed Clips')).toBeInTheDocument();
+      expect(screen.getByText('Q1')).toBeInTheDocument();
+      expect(screen.getByText('No Ads')).toBeInTheDocument();
+      expect(screen.getByText('Ad break')).toBeInTheDocument();
+
+      const watchButtons = screen.getAllByText('Watch');
+      fireEvent.click(watchButtons[watchButtons.length - 1]);
+      expect(mockShowVideo).toHaveBeenCalledWith(
+        '/api/channels/recordings/rec-1/clips/clip-q1/file/',
+        'vod',
+        expect.objectContaining({ name: 'Test Show (Q1)' })
+      );
+    });
+
+    it('deletes a derived clip when trash button is clicked', async () => {
+      const fetchRecordings = vi.fn().mockResolvedValue([]);
+      useChannelsStore.getState = vi.fn(() => ({ fetchRecordings }));
+      vi.mocked(RecordingCardUtils.deleteRecordingClip).mockResolvedValue({ success: true });
+      const rec = makeRecording({
+        custom_properties: {
+          ...makeRecording().custom_properties,
+          derived_clips: [
+            {
+              id: 'clip-q1',
+              label: 'Q1',
+              kind: 'quarter',
+              file_url: '/api/channels/recordings/rec-1/clips/clip-q1/file/',
+              duration_sec: 1800,
+              size_bytes: 500 * 1024 * 1024,
+            },
+          ],
+        },
+      });
+      setupMocks({ recording: rec });
+      render(<RecordingDetailsModal {...defaultProps()} recording={rec} />);
+
+      fireEvent.click(screen.getByTestId('icon-trash').closest('button'));
+      await waitFor(() => {
+        expect(RecordingCardUtils.deleteRecordingClip).toHaveBeenCalledWith(
+          'rec-1',
+          'clip-q1'
+        );
+      });
+    });
+
+    it('hides Split Video and shows Original file deleted when original_deleted is true', () => {
+      const rec = makeRecording({
+        custom_properties: {
+          ...makeRecording().custom_properties,
+          original_deleted: true,
+          file_url: undefined,
+          derived_clips: [
+            {
+              id: 'clip-q1',
+              label: 'Q1',
+              kind: 'quarter',
+              file_url: '/api/channels/recordings/rec-1/clips/clip-q1/file/',
+              duration_sec: 1800,
+              size_bytes: 500 * 1024 * 1024,
+            },
+          ],
+        },
+      });
+      setupMocks({ recording: rec });
+      render(<RecordingDetailsModal {...defaultProps()} recording={rec} />);
+
+      expect(screen.getByText('Original file deleted')).toBeInTheDocument();
+      expect(screen.queryByText('Split Video')).not.toBeInTheDocument();
+      expect(screen.queryByText('Remove commercials')).not.toBeInTheDocument();
     });
   });
 });

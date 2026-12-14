@@ -18,14 +18,26 @@ vi.mock('../../../utils/dateTimeUtils.js', () => ({
 
 vi.mock('../../../utils/cards/RecordingCardUtils.js', () => ({
   deleteRecordingById: vi.fn(),
+  deleteRecordingClip: vi.fn(),
   deleteSeriesAndRule: vi.fn(),
   extendRecordingById: vi.fn(),
+  formatClipDuration: vi.fn((s) => `${s}s`),
+  formatClipSize: vi.fn((b) => `${b}B`),
   getChannelLogoUrl: vi.fn(),
+  getClipUrl: vi.fn((c) => c?.file_url),
   getPosterUrl: vi.fn(),
+  getRecordingProgressInfo: vi.fn((cp) => {
+    const job = cp?.processing_job;
+    if (job?.status === 'running') {
+      return { percent: job.percent ?? 0, stage: job.stage || 'processing', label: job.detail || 'Processing' };
+    }
+    return null;
+  }),
   getRecordingUrl: vi.fn(),
   getSeasonLabel: vi.fn(),
   getSeriesInfo: vi.fn(),
   getShowVideoUrl: vi.fn(),
+  processRecording: vi.fn(),
   removeRecording: vi.fn(),
   runComSkip: vi.fn(),
   stopRecordingById: vi.fn(),
@@ -103,6 +115,9 @@ vi.mock('@mantine/core', async () => ({
         {children}
       </div>
     ) : null,
+  Progress: ({ value }) => (
+    <div data-testid="progress-bar" data-value={value} />
+  ),
   Stack: ({ children }) => <div>{children}</div>,
   Text: ({ children, size, c, fw, title, lineClamp, style }) => (
     <span data-size={size} data-color={c} data-fw={fw} style={style}>
@@ -117,8 +132,18 @@ vi.mock('lucide-react', () => ({
   ListOrdered: () => <svg data-testid="icon-list-ordered" />,
   AlertTriangle: () => <svg data-testid="icon-alert-triangle" />,
   Plus: () => <svg data-testid="icon-plus" />,
+  Scissors: () => <svg data-testid="icon-scissors" />,
   Square: () => <svg data-testid="icon-square" />,
   SquareX: () => <svg data-testid="icon-square-x" />,
+}));
+
+vi.mock('../../forms/RecordingSplitModal.jsx', () => ({
+  default: ({ opened, onClose }) =>
+    opened ? (
+      <div data-testid="split-modal">
+        <button onClick={onClose}>Close Split</button>
+      </div>
+    ) : null,
 }));
 
 // ── RecordingSynopsis ──────────────────────────────────────────────────────────
@@ -247,6 +272,23 @@ const setupMocks = ({
 };
 
 describe('RecordingCard', () => {
+  it('offers to open the folder next to Watch', () => {
+    const recording = makeRecording({
+      custom_properties: { file_path: '/data/recordings/koofr/TV/a.mkv' },
+    });
+    setupMocks({ recording });
+    render(<RecordingCard recording={recording} channel={makeChannel()} />);
+    expect(screen.getByText('Open folder')).toBeInTheDocument();
+  });
+
+  it('offers no folder without a file', () => {
+    setupMocks();
+    render(
+      <RecordingCard recording={makeRecording()} channel={makeChannel()} />
+    );
+    expect(screen.queryByText('Open folder')).not.toBeInTheDocument();
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     vi.mocked(RecordingCardUtils.stopRecordingById).mockResolvedValue(
@@ -1090,6 +1132,117 @@ describe('RecordingCard', () => {
       await expect(
         waitFor(() => fireEvent.click(screen.getByText('Only this upcoming')))
       ).resolves.not.toThrow();
+    });
+  });
+
+  describe('split video and live progress', () => {
+    it('shows Split Video button for completed recording with file_url and opens modal', () => {
+      const recording = makeRecording({
+        start_time: PAST,
+        end_time: PAST,
+        custom_properties: {
+          status: 'completed',
+          file_url: '/api/channels/recordings/rec-1/file/',
+          program: { title: 'Big Match' },
+        },
+      });
+      setupMocks({ recording });
+      render(<RecordingCard recording={recording} channel={makeChannel()} />);
+
+      const splitBtn = screen.getByText('Split Video').closest('button');
+      expect(splitBtn).toBeInTheDocument();
+      fireEvent.click(splitBtn);
+      expect(screen.getByTestId('split-modal')).toBeInTheDocument();
+    });
+
+    it('renders progress bar and percentage when processing_job is running', () => {
+      const recording = makeRecording({
+        start_time: PAST,
+        end_time: PAST,
+        custom_properties: {
+          status: 'completed',
+          file_url: '/api/channels/recordings/rec-1/file/',
+          program: { title: 'Big Match' },
+          processing_job: {
+            status: 'running',
+            stage: 'analyzing_ads',
+            percent: 42,
+            detail: 'Analyzing commercials (42%)',
+          },
+        },
+      });
+      setupMocks({ recording });
+      render(<RecordingCard recording={recording} channel={makeChannel()} />);
+
+      expect(screen.getByText('42%')).toBeInTheDocument();
+      expect(screen.getByText('Analyzing commercials (42%)')).toBeInTheDocument();
+      expect(screen.getByTestId('progress-bar')).toHaveAttribute('data-value', '42');
+      expect(screen.getByText('Split Video').closest('button')).toBeDisabled();
+    });
+
+    it('renders derived clips count badge', () => {
+      const recording = makeRecording({
+        start_time: PAST,
+        end_time: PAST,
+        custom_properties: {
+          status: 'completed',
+          file_url: '/api/channels/recordings/rec-1/file/',
+          program: { title: 'Big Match' },
+          derived_clips: [{ id: 'q1' }, { id: 'q2' }, { id: 'q3' }, { id: 'q4' }],
+        },
+      });
+      setupMocks({ recording });
+      render(<RecordingCard recording={recording} channel={makeChannel()} />);
+      expect(screen.getByText('4 clips')).toBeInTheDocument();
+    });
+
+    it('renders a single root element in the grid when modals are closed', () => {
+      const recording = makeRecording({
+        start_time: PAST,
+        end_time: PAST,
+        custom_properties: {
+          status: 'completed',
+          file_url: '/api/channels/recordings/rec-1/file/',
+          program: { title: 'Big Match' },
+        },
+      });
+      setupMocks({ recording });
+      const { container } = render(
+        <RecordingCard recording={recording} channel={makeChannel()} />
+      );
+      expect(container.children).toHaveLength(1);
+    });
+
+    it('shows Original deleted badge, hides Split/Remove commercials, and plays first clip when original_deleted is true', () => {
+      const recording = makeRecording({
+        start_time: PAST,
+        end_time: PAST,
+        custom_properties: {
+          status: 'completed',
+          original_deleted: true,
+          program: { title: 'Big Match' },
+          derived_clips: [
+            {
+              id: 'q1',
+              label: 'Q1',
+              file_url: '/api/channels/recordings/rec-1/clips/q1/file/',
+            },
+          ],
+        },
+      });
+      const { mockShowVideo } = setupMocks({ recording });
+      render(<RecordingCard recording={recording} channel={makeChannel()} />);
+
+      expect(screen.getByText('Original deleted')).toBeInTheDocument();
+      expect(screen.queryByText('Split Video')).not.toBeInTheDocument();
+      expect(screen.queryByText('Remove commercials')).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByText('Watch'));
+      expect(mockShowVideo).toHaveBeenCalledWith(
+        '/api/channels/recordings/rec-1/clips/q1/file/',
+        'vod',
+        expect.objectContaining({ name: 'Big Match (Q1)' })
+      );
     });
   });
 });

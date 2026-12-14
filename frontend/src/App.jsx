@@ -15,6 +15,7 @@ import Stats from './pages/Stats';
 import LogFilesPage from './pages/LogFiles';
 import LogFileViewPage from './pages/LogFileView';
 import DVR from './pages/DVR';
+import DownloadsPage from './pages/Downloads';
 import Settings from './pages/Settings';
 import PluginsPage from './pages/Plugins';
 import PluginBrowsePage from './pages/PluginBrowse';
@@ -27,6 +28,7 @@ import useAuthStore from './store/auth';
 import useBrowserStorage from './hooks/useBrowserStorage';
 import { useMediaQuery } from '@mantine/hooks';
 import FloatingVideo from './components/FloatingVideo';
+import PlaybackConflictModal from './components/PlaybackConflictModal';
 import { WebsocketProvider } from './WebSocket';
 import { Box, AppShell, MantineProvider } from '@mantine/core';
 import '@mantine/core/styles.css'; // Ensure Mantine global styles load
@@ -200,6 +202,10 @@ const App = () => {
                             <Route path="/settings" element={<Settings />} />
                             <Route path="/logos" element={<LogosPage />} />
                             <Route path="/vods" element={<VODsPage />} />
+                            <Route
+                              path="/downloads"
+                              element={<DownloadsPage />}
+                            />
                           </>
                         ) : (
                           <Route path="/login" element={<Login />} />
@@ -226,6 +232,7 @@ const App = () => {
         </WebsocketProvider>
 
         <FloatingVideo />
+        <PlaybackConflictModal />
       </ErrorBoundary>
     </MantineProvider>
   );

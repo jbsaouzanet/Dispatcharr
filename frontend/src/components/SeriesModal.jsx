@@ -24,8 +24,10 @@ import {
   TabsList,
   TabsPanel,
   TabsTab,
+  Checkbox,
 } from '@mantine/core';
-import { Play, Copy } from 'lucide-react';
+import { Play, Copy, Download } from 'lucide-react';
+import useVodDownloads from '../hooks/useVodDownloads';
 import { copyToClipboard } from '../utils';
 import useVODStore from '../store/useVODStore';
 import useVideoStore from '../store/useVideoStore';
@@ -466,6 +468,38 @@ const SeriesModal = ({ series, opened, onClose }) => {
     });
   };
 
+  const { isAdmin, labels, pending, download } = useVodDownloads(opened);
+  const [selected, setSelected] = useState(() => new Set());
+
+  // A selection only makes sense for the series and source it was made on.
+  useEffect(() => {
+    setSelected(new Set());
+  }, [opened, series?.id]);
+
+  const setChecked = (episodes, checked) => {
+    setSelected((previous) => {
+      const next = new Set(previous);
+      episodes.forEach((episode) =>
+        checked ? next.add(episode.uuid) : next.delete(episode.uuid)
+      );
+      return next;
+    });
+  };
+
+  const allSelected =
+    seriesEpisodes.length > 0 &&
+    seriesEpisodes.every((episode) => selected.has(episode.uuid));
+
+  const handleDownloadSelected = async () => {
+    // Series order, whatever order the boxes were ticked in.
+    const uuids = seriesEpisodes
+      .filter((episode) => selected.has(episode.uuid))
+      .map((episode) => episode.uuid);
+    if (await download('episode', uuids, selectedProvider)) {
+      setSelected(new Set());
+    }
+  };
+
   const handleEpisodeRowClick = (episode) => {
     setExpandedEpisode(expandedEpisode === episode.id ? null : episode.id);
   };
@@ -478,6 +512,8 @@ const SeriesModal = ({ series, opened, onClose }) => {
   const onChangeSelectedProvider = (value) => {
     const provider = providers.find((p) => p.id.toString() === value);
     setSelectedProvider(provider);
+    // Another source has other episodes: the ticked ones no longer apply.
+    setSelected(new Set());
     if (provider) {
       const requestId = ++detailsRequestIdRef.current;
       setLoadingDetails(true);
@@ -618,6 +654,28 @@ const SeriesModal = ({ series, opened, onClose }) => {
                 {seriesEpisodes.length > 0 && <> ({seriesEpisodes.length})</>}
               </Title>
 
+              {isAdmin && !loadingDetails && seriesEpisodes.length > 0 && (
+                <Group justify="space-between">
+                  <Button
+                    variant="subtle"
+                    size="xs"
+                    onClick={() => setChecked(seriesEpisodes, !allSelected)}
+                  >
+                    {allSelected
+                      ? 'Tout désélectionner'
+                      : 'Tout sélectionner (série)'}
+                  </Button>
+                  <Button
+                    size="xs"
+                    leftSection={<Download size={14} />}
+                    disabled={pending || selected.size === 0}
+                    onClick={handleDownloadSelected}
+                  >
+                    Télécharger ({selected.size})
+                  </Button>
+                </Group>
+              )}
+
               {loadingDetails ? (
                 <Flex justify="center" py="xl">
                   <Loader />
@@ -637,11 +695,41 @@ const SeriesModal = ({ series, opened, onClose }) => {
                       <Table striped highlightOnHover>
                         <TableThead>
                           <TableTr>
+                            {isAdmin && (
+                              <TableTh style={{ width: '40px' }}>
+                                <Checkbox
+                                  aria-label={`Sélectionner la saison ${season}`}
+                                  checked={episodesBySeason[season]?.every(
+                                    (e) => selected.has(e.uuid)
+                                  )}
+                                  indeterminate={
+                                    episodesBySeason[season]?.some((e) =>
+                                      selected.has(e.uuid)
+                                    ) &&
+                                    !episodesBySeason[season]?.every((e) =>
+                                      selected.has(e.uuid)
+                                    )
+                                  }
+                                  onChange={(event) =>
+                                    setChecked(
+                                      episodesBySeason[season],
+                                      event.currentTarget.checked
+                                    )
+                                  }
+                                />
+                              </TableTh>
+                            )}
                             <TableTh style={{ width: '60px' }}>Ep</TableTh>
                             <TableTh>Title</TableTh>
-                            <TableTh style={{ width: '80px' }}>Duration</TableTh>
+                            <TableTh style={{ width: '80px' }}>
+                              Duration
+                            </TableTh>
                             <TableTh style={{ width: '60px' }}>Date</TableTh>
-                            <TableTh style={{ width: '80px' }}>Action</TableTh>
+                            <TableTh
+                              style={{ width: isAdmin ? '110px' : '80px' }}
+                            >
+                              Action
+                            </TableTh>
                           </TableTr>
                         </TableThead>
                         <TableTbody>
@@ -651,6 +739,20 @@ const SeriesModal = ({ series, opened, onClose }) => {
                                 style={{ cursor: 'pointer' }}
                                 onClick={() => handleEpisodeRowClick(episode)}
                               >
+                                {isAdmin && (
+                                  <TableTd onClick={(e) => e.stopPropagation()}>
+                                    <Checkbox
+                                      aria-label={`Sélectionner ${episode.name}`}
+                                      checked={selected.has(episode.uuid)}
+                                      onChange={(event) =>
+                                        setChecked(
+                                          [episode],
+                                          event.currentTarget.checked
+                                        )
+                                      }
+                                    />
+                                  </TableTd>
+                                )}
                                 <TableTd>
                                   <Badge size="sm" variant="outline">
                                     {episode.episode_number || '?'}
@@ -661,6 +763,11 @@ const SeriesModal = ({ series, opened, onClose }) => {
                                     <Text size="sm" weight={500}>
                                       {episode.name}
                                     </Text>
+                                    {labels[episode.uuid] && (
+                                      <Badge size="xs" color="teal">
+                                        {labels[episode.uuid]}
+                                      </Badge>
+                                    )}
                                     {episode.genre && (
                                       <Text size="xs" color="dimmed">
                                         {episode.genre}
@@ -679,7 +786,7 @@ const SeriesModal = ({ series, opened, onClose }) => {
                                   </Text>
                                 </TableTd>
                                 <TableTd>
-                                  <Group spacing="xs">
+                                  <Group spacing="xs" wrap="nowrap">
                                     <ActionIcon
                                       variant="filled"
                                       color="blue"
@@ -706,13 +813,32 @@ const SeriesModal = ({ series, opened, onClose }) => {
                                     >
                                       <Copy size={12} />
                                     </ActionIcon>
+                                    {isAdmin && (
+                                      <ActionIcon
+                                        variant="outline"
+                                        color="teal"
+                                        size="sm"
+                                        aria-label={`Télécharger ${episode.name}`}
+                                        disabled={pending}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          download(
+                                            'episode',
+                                            [episode.uuid],
+                                            selectedProvider
+                                          );
+                                        }}
+                                      >
+                                        <Download size={12} />
+                                      </ActionIcon>
+                                    )}
                                   </Group>
                                 </TableTd>
                               </TableTr>
                               {expandedEpisode === episode.id && (
                                 <TableTr>
                                   <TableTd
-                                    colSpan={5}
+                                    colSpan={isAdmin ? 6 : 5}
                                     p={16}
                                     style={{
                                       backgroundColor: '#2A2A2E',

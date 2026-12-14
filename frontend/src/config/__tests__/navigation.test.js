@@ -113,6 +113,7 @@ describe('navigation config', () => {
         'dvr',
         'stats',
         'plugins',
+        'downloads',
       ];
       const result = getOrderedNavItems(customOrder, true);
 

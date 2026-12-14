@@ -3712,10 +3712,12 @@ class RecordingViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         # file/hls use AllowAny so DRF does not reject requests before auth
         # classes run; _playable_recording enforces authenticated access.
-        if self.action in ('file', 'hls'):
+        if self.action in ('file', 'hls', 'clip_file'):
             return [AllowAny()]
         if self.action in ('list', 'retrieve'):
             return [IsDVRViewer()]
+        if self.action == 'playback_check':
+            return [Authenticated()]
         if self.action in (
             'create',
             'update',
@@ -3724,8 +3726,11 @@ class RecordingViewSet(viewsets.ModelViewSet):
             'stop',
             'extend',
             'comskip',
+            'process',
+            'delete_clip',
             'refresh_artwork',
             'update_metadata',
+            'check_conflicts',
         ):
             return [IsAdminOrDVRManager()]
         return permissions_for_action(self, default=IsAdminOrDVRManager)
@@ -3754,16 +3759,254 @@ class RecordingViewSet(viewsets.ModelViewSet):
             return None, JsonResponse({"error": "Forbidden"}, status=403)
         raise Http404
 
+    def create(self, request, *args, **kwargs):
+        from apps.channels.recording_conflicts import apply_conflict_resolution
+
+        resolution = request.data.get("conflict_resolution")
+        if resolution is None:
+            return super().create(request, *args, **kwargs)
+
+        if not isinstance(resolution, dict):
+            return Response(
+                {"error": "conflict_resolution must be an object"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        payload = request.data.copy() if hasattr(request.data, "copy") else dict(request.data)
+        payload.pop("conflict_resolution", None)
+
+        if resolution.get("proposed_start_time"):
+            payload["start_time"] = resolution["proposed_start_time"]
+        if resolution.get("proposed_end_time"):
+            payload["end_time"] = resolution["proposed_end_time"]
+
+        # Preserve EPG metadata while skipping duplicate pre/post offset expansion
+        # when conflict resolution already calculated exact boundaries.
+        cp = payload.get("custom_properties")
+        if isinstance(cp, dict) and (
+            resolution.get("proposed_start_time") or resolution.get("proposed_end_time")
+        ):
+            payload["custom_properties"] = {**cp, "conflict_adjusted": True}
+
+        serializer = self.get_serializer(data=payload)
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            with transaction.atomic():
+                apply_conflict_resolution(resolution)
+                self.perform_create(serializer)
+        except ValueError as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_409_CONFLICT)
+
+        headers = self.get_success_headers(serializer.data)
+        return Response(
+            serializer.data, status=status.HTTP_201_CREATED, headers=headers
+        )
+
+    @action(detail=False, methods=["post"], url_path="check-conflicts")
+    def check_conflicts(self, request):
+        """Preview scheduling conflicts and 1-click resolutions for a DVR slot."""
+        from django.utils.dateparse import parse_datetime
+        from apps.channels.recording_conflicts import (
+            analyze_recording_conflicts,
+            apply_epg_offsets,
+        )
+
+        channel_id = request.data.get("channel")
+        start_raw = request.data.get("start_time")
+        end_raw = request.data.get("end_time")
+        custom_properties = request.data.get("custom_properties")
+        exclude_id = request.data.get("exclude_recording_id")
+
+        if not channel_id or not start_raw or not end_raw:
+            return Response(
+                {"error": "channel, start_time, and end_time are required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        channel = get_object_or_404(
+            channels_queryset_for_user(Channel.objects.all(), request.user),
+            pk=channel_id,
+        )
+        start_time = parse_datetime(str(start_raw))
+        end_time = parse_datetime(str(end_raw))
+        if start_time is None or end_time is None:
+            return Response(
+                {"error": "Invalid start_time or end_time"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        adj_start, adj_end = apply_epg_offsets(
+            start_time, end_time, custom_properties=custom_properties
+        )
+        if not adj_start or not adj_end or adj_end <= adj_start:
+            return Response(
+                {"error": "End time must be after start time."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        result = analyze_recording_conflicts(
+            channel,
+            adj_start,
+            adj_end,
+            exclude_recording_id=exclude_id,
+        )
+        return Response(result)
+
+    @action(detail=False, methods=["post"], url_path="playback-check")
+    def playback_check(self, request):
+        """Check if Live/VOD playback conflicts with active/imminent DVR or downloads."""
+        from apps.channels.recording_conflicts import check_playback_conflict
+
+        content_type = request.data.get("content_type", "live")
+        channel_id = request.data.get("channel_id")
+        channel_uuid = request.data.get("channel_uuid")
+        content_uuid = request.data.get("content_uuid")
+        result = check_playback_conflict(
+            content_type,
+            channel_id=channel_id,
+            channel_uuid=channel_uuid,
+            content_uuid=content_uuid,
+        )
+        return Response(result)
+
     @action(detail=True, methods=["post"], url_path="comskip")
     def comskip(self, request, pk=None):
-        """Trigger comskip processing for this recording."""
+        """Trigger non-destructive comskip processing for this recording."""
         from .tasks import comskip_process_recording
         rec = self.get_object()
+        cp = rec.custom_properties or {}
+        if (cp.get("processing_job") or {}).get("status") == "running":
+            return Response(
+                {"success": False, "error": "A processing job is already running for this recording."},
+                status=status.HTTP_409_CONFLICT,
+            )
         try:
             comskip_process_recording.delay(rec.id)
             return Response({"success": True, "queued": True})
         except Exception as e:
             return Response({"success": False, "error": str(e)}, status=400)
+
+    @action(detail=True, methods=["post"], url_path="process")
+    def process(self, request, pk=None):
+        """Trigger non-destructive ad removal and/or splitting for this recording."""
+        from .dvr_split import VALID_SPLIT_MODES
+        from .tasks import process_recording_media_task
+
+        rec = self.get_object()
+        cp = rec.custom_properties or {}
+        if (cp.get("processing_job") or {}).get("status") == "running":
+            return Response(
+                {"success": False, "error": "A processing job is already running for this recording."},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        file_path = _resolve_recording_storage_path(cp.get("file_path"))
+        if not file_path or not os.path.exists(file_path) or os.path.getsize(file_path) == 0:
+            return Response(
+                {"success": False, "error": "Recording file is not available yet."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        data = request.data if isinstance(request.data, dict) else {}
+        split_mode = str(data.get("split_mode") or "quarters").strip()
+        if split_mode not in VALID_SPLIT_MODES:
+            return Response(
+                {"success": False, "error": f"Invalid split_mode: {split_mode}"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        remove_ads = bool(data.get("remove_ads", True))
+        keep_no_ads_full = bool(data.get("keep_no_ads_full", False))
+        delete_original = bool(data.get("delete_original", False))
+        if split_mode == "none" and not remove_ads:
+            return Response(
+                {"success": False, "error": "Select at least ad removal or a split mode."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            part_minutes = float(data.get("part_minutes") or 30.0)
+        except (TypeError, ValueError):
+            part_minutes = 30.0
+        part_minutes = max(1.0, min(600.0, part_minutes))
+
+        try:
+            part_count = int(data.get("part_count") or 4)
+        except (TypeError, ValueError):
+            part_count = 4
+        part_count = max(2, min(20, part_count))
+
+        try:
+            process_recording_media_task.delay(
+                rec.id,
+                remove_ads=remove_ads,
+                keep_no_ads_full=keep_no_ads_full,
+                split_mode=split_mode,
+                part_minutes=part_minutes,
+                part_count=part_count,
+                delete_original=delete_original,
+            )
+            return Response({"success": True, "queued": True}, status=status.HTTP_202_ACCEPTED)
+        except Exception as e:
+            return Response({"success": False, "error": str(e)}, status=400)
+
+    def _stream_video_file(self, request, file_path, file_name):
+        """Serve a recording or clip MKV/MP4 with HTTP Range support."""
+        ext = os.path.splitext(file_path)[1].lower()
+        if ext == ".mp4":
+            content_type = "video/mp4"
+        elif ext == ".mkv":
+            content_type = "video/x-matroska"
+        else:
+            content_type = mimetypes.guess_type(file_path)[0] or "application/octet-stream"
+
+        file_size = os.path.getsize(file_path)
+        range_header = request.META.get("HTTP_RANGE", "").strip()
+
+        def file_iterator(path, start=0, end=None, chunk_size=8192):
+            with open(path, "rb") as f:
+                f.seek(start)
+                remaining = (end - start + 1) if end is not None else None
+                while True:
+                    if remaining is not None and remaining <= 0:
+                        break
+                    bytes_to_read = min(chunk_size, remaining) if remaining is not None else chunk_size
+                    data = f.read(bytes_to_read)
+                    if not data:
+                        break
+                    if remaining is not None:
+                        remaining -= len(data)
+                    yield data
+
+        if range_header and range_header.startswith("bytes="):
+            try:
+                range_spec = range_header.split("=", 1)[1]
+                start_str, end_str = range_spec.split("-", 1)
+                start = int(start_str) if start_str else 0
+                end = int(end_str) if end_str else file_size - 1
+                start = max(0, start)
+                end = min(file_size - 1, end)
+                length = end - start + 1
+
+                resp = StreamingHttpResponse(
+                    file_iterator(file_path, start, end),
+                    status=206,
+                    content_type=content_type,
+                )
+                resp["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+                resp["Content-Length"] = str(length)
+                resp["Accept-Ranges"] = "bytes"
+                resp["Content-Disposition"] = f"inline; filename=\"{file_name}\""
+                return resp
+            except Exception:
+                pass
+
+        response = FileResponse(open(file_path, "rb"), content_type=content_type)
+        response["Content-Length"] = str(file_size)
+        response["Accept-Ranges"] = "bytes"
+        response["Content-Disposition"] = f"inline; filename=\"{file_name}\""
+        return response
 
     @action(
         detail=True,
@@ -3799,64 +4042,60 @@ class RecordingViewSet(viewsets.ModelViewSet):
             if not file_path or not os.path.exists(file_path):
                 raise Http404("Recording file not found")
 
-        # Guess content type
-        ext = os.path.splitext(file_path)[1].lower()
-        if ext == ".mp4":
-            content_type = "video/mp4"
-        elif ext == ".mkv":
-            content_type = "video/x-matroska"
-        else:
-            content_type = mimetypes.guess_type(file_path)[0] or "application/octet-stream"
+        return self._stream_video_file(request, file_path, file_name)
 
-        file_size = os.path.getsize(file_path)
-        range_header = request.META.get("HTTP_RANGE", "").strip()
+    def clip_file(self, request, pk=None, clip_id=None):
+        """Stream a derived clip file for a recording with HTTP Range support."""
+        if not network_access_allowed(request, "STREAMS"):
+            return JsonResponse({"error": "Forbidden"}, status=403)
+        recording, denied = self._playable_recording(request, pk)
+        if denied is not None:
+            return denied
 
-        def file_iterator(path, start=0, end=None, chunk_size=8192):
-            with open(path, "rb") as f:
-                f.seek(start)
-                remaining = (end - start + 1) if end is not None else None
-                while True:
-                    if remaining is not None and remaining <= 0:
-                        break
-                    bytes_to_read = min(chunk_size, remaining) if remaining is not None else chunk_size
-                    data = f.read(bytes_to_read)
-                    if not data:
-                        break
-                    if remaining is not None:
-                        remaining -= len(data)
-                    yield data
+        cp = recording.custom_properties or {}
+        clips = cp.get("derived_clips") or []
+        clip = next((c for c in clips if isinstance(c, dict) and c.get("id") == clip_id), None)
+        if clip is None:
+            raise Http404("Clip not found")
 
-        if range_header and range_header.startswith("bytes="):
-            # Parse Range header
+        clip_path = _resolve_recording_storage_path(clip.get("file_path"))
+        if not clip_path or not os.path.exists(clip_path) or os.path.getsize(clip_path) == 0:
+            raise Http404("Clip file not found")
+
+        clip_name = clip.get("file_name") or os.path.basename(clip_path)
+        return self._stream_video_file(request, clip_path, clip_name)
+
+    def delete_clip(self, request, pk=None, clip_id=None):
+        """Delete one derived clip without touching the original recording file."""
+        recording = self.get_object()
+        cp = (recording.custom_properties or {}).copy()
+        clips = [c for c in (cp.get("derived_clips") or []) if isinstance(c, dict)]
+        target = next((c for c in clips if c.get("id") == clip_id), None)
+        if target is None:
+            raise Http404("Clip not found")
+
+        clip_path = _resolve_recording_storage_path(target.get("file_path"))
+        if clip_path and os.path.exists(clip_path):
             try:
-                range_spec = range_header.split("=", 1)[1]
-                start_str, end_str = range_spec.split("-", 1)
-                start = int(start_str) if start_str else 0
-                end = int(end_str) if end_str else file_size - 1
-                start = max(0, start)
-                end = min(file_size - 1, end)
-                length = end - start + 1
+                os.remove(clip_path)
+            except OSError as exc:
+                logger.warning(f"Failed to delete clip file {clip_path}: {exc}")
 
-                resp = StreamingHttpResponse(
-                    file_iterator(file_path, start, end),
-                    status=206,
-                    content_type=content_type,
-                )
-                resp["Content-Range"] = f"bytes {start}-{end}/{file_size}"
-                resp["Content-Length"] = str(length)
-                resp["Accept-Ranges"] = "bytes"
-                resp["Content-Disposition"] = f"inline; filename=\"{file_name}\""
-                return resp
-            except Exception:
-                # Fall back to full file if parsing fails
-                pass
+        cp["derived_clips"] = [c for c in clips if c.get("id") != clip_id]
+        recording.custom_properties = cp
+        recording.save(update_fields=["custom_properties"])
 
-        # Full file response
-        response = FileResponse(open(file_path, "rb"), content_type=content_type)
-        response["Content-Length"] = str(file_size)
-        response["Accept-Ranges"] = "bytes"
-        response["Content-Disposition"] = f"inline; filename=\"{file_name}\""
-        return response
+        try:
+            from core.utils import send_websocket_update
+            send_websocket_update("updates", "update", {
+                "success": True,
+                "type": "recording_updated",
+                "recording_id": recording.id,
+            })
+        except Exception:
+            pass
+
+        return Response({"success": True, "deleted_clip_id": clip_id})
 
     @action(
         detail=True,
@@ -4200,6 +4439,18 @@ class RecordingViewSet(viewsets.ModelViewSet):
         rec_status = cp.get("status", "")
         file_path = _resolve_recording_storage_path(cp.get("file_path"))
         hls_dir = _resolve_recording_storage_path(cp.get("_hls_dir"))
+        clip_paths = [
+            _resolve_recording_storage_path(c.get("file_path"))
+            for c in (cp.get("derived_clips") or [])
+            if isinstance(c, dict)
+        ]
+        anchor_path = file_path or next((p for p in clip_paths if p), None)
+        clips_dir = None
+        if anchor_path:
+            from apps.channels.dvr_split import clips_dir_for_recording
+            clips_dir = _resolve_recording_storage_path(
+                clips_dir_for_recording(anchor_path, recording_id)
+            )
         channel_uuid = str(instance.channel.uuid)
 
         # Stop writes "stopped" before remux. remux_success is only set at finalize,
@@ -4311,13 +4562,19 @@ class RecordingViewSet(viewsets.ModelViewSet):
             # Best-effort file cleanup in case run_recording already exited
             # before the DB delete.
             _safe_remove(file_path)
+            for cpath in clip_paths:
+                _safe_remove(cpath)
             _safe_rmtree(hls_dir)
+            _safe_rmtree(clips_dir)
 
             # If removing the file/HLS dir leaves the show/season folder
             # empty, clean those up too.  Both paths share the same parent
             # in normal layouts, but run the prune for each just in case.
             _prune_empty_parents(file_path)
+            for cpath in clip_paths:
+                _prune_empty_parents(cpath)
             _prune_empty_parents(hls_dir)
+            _prune_empty_parents(clips_dir)
 
             try:
                 from django.db import connection as _conn
