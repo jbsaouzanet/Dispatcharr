@@ -36,19 +36,29 @@ vi.mock('lucide-react', async (importOriginal) => {
 // Mock Mantine components
 vi.mock('@mantine/core', async () => {
   const React = await import('react');
-  const PopoverContext = React.createContext(false);
+  const PopoverContext = React.createContext({ opened: false, zIndex: undefined });
   const Popover = Object.assign(
-    ({ opened, children }) => (
-      <PopoverContext.Provider value={Boolean(opened)}>
+    ({ opened, zIndex, children }) => (
+      <PopoverContext.Provider value={{ opened: Boolean(opened), zIndex }}>
         {children}
       </PopoverContext.Provider>
     ),
     {
-      Target: ({ children }) => children,
+      Target: ({ children }) => {
+        const { opened } = React.useContext(PopoverContext);
+        return React.isValidElement(children)
+          ? React.cloneElement(children, {
+              'aria-haspopup': 'dialog',
+              'aria-expanded': String(opened),
+            })
+          : children;
+      },
       Dropdown: ({ children }) => {
-        const opened = React.useContext(PopoverContext);
+        const { opened, zIndex } = React.useContext(PopoverContext);
         return opened ? (
-          <div data-testid="popover-dropdown">{children}</div>
+          <div data-testid="popover-dropdown" data-z-index={zIndex}>
+            {children}
+          </div>
         ) : null;
       },
     }
@@ -866,6 +876,12 @@ describe('GuideRow', () => {
       fireEvent.click(logo);
 
       expect(mockData.handleLogoClick).not.toHaveBeenCalled();
+      expect(logo).toHaveAttribute('aria-haspopup', 'dialog');
+      expect(logo).toHaveAttribute('aria-expanded', 'true');
+      expect(screen.getByTestId('popover-dropdown')).toHaveAttribute(
+        'data-z-index',
+        '1100'
+      );
       expect(screen.getByTestId('popover-dropdown')).toBeInTheDocument();
       expect(screen.getByTestId('variant-option-ch-uhd')).toHaveTextContent(
         'UHD'

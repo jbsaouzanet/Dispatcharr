@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { render, screen, waitFor, fireEvent, within } from '@testing-library/react';
 import API from '../../api';
 import dayjs from 'dayjs';
 import Guide from '../Guide';
@@ -362,7 +362,13 @@ vi.mock('../../components/ProgramDetailModal', () => ({
 }));
 vi.mock('../../components/modals/ProgramSearchModal', () => ({
   __esModule: true,
-  default: ({ opened, onClose, channels = [], onRecordProgram }) =>
+  default: ({
+    opened,
+    onClose,
+    channels = [],
+    onSelectProgram,
+    onRecordProgram,
+  }) =>
     opened ? (
       <div
         data-testid="program-search-modal"
@@ -370,17 +376,30 @@ vi.mock('../../components/modals/ProgramSearchModal', () => ({
       >
         <button onClick={onClose}>Close Search</button>
         {channels[0] && (
-          <button
-            data-testid="search-record-first"
-            onClick={() =>
-              onRecordProgram?.(
-                { id: 'prog-search-1', tvg_id: 'bein-tvg', title: 'Live Match' },
-                channels[0]
-              )
-            }
-          >
-            Record First Search Result
-          </button>
+          <>
+            <button
+              data-testid="search-select-first"
+              onClick={() =>
+                onSelectProgram?.(
+                  { id: 'prog-search-1', tvg_id: 'bein-tvg', title: 'Live Match' },
+                  channels[0]
+                )
+              }
+            >
+              Select First Search Result
+            </button>
+            <button
+              data-testid="search-record-first"
+              onClick={() =>
+                onRecordProgram?.(
+                  { id: 'prog-search-1', tvg_id: 'bein-tvg', title: 'Live Match' },
+                  channels[0]
+                )
+              }
+            >
+              Record First Search Result
+            </button>
+          </>
         )}
       </div>
     ) : null,
@@ -1369,6 +1388,104 @@ describe('Guide', () => {
           screen.getByTestId('program-recording-modal')
         ).toHaveAttribute('data-channel-id', '103');
       });
+    });
+
+    it('falls back to allChannelGroupByChannelId for EPG source and ProgramSearchModal detail variants when grid is filtered', async () => {
+      vi.useRealTimers();
+      setupVariantGuideMocks();
+      // Filter grid down to only the UHD channel (101)
+      guideUtils.filterGuideChannels.mockImplementation(() => [uhdChannel]);
+
+      const user = userEvent.setup({ delay: null });
+      render(<Guide />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId('guide-row')).toHaveLength(1);
+      });
+
+      // Clicking the filtered row directly only has 1 variant in channelGroupByChannelId
+      await user.click(screen.getByTestId('guide-row-select'));
+      await waitFor(() => {
+        expect(screen.getByTestId('program-detail-modal')).toBeInTheDocument();
+      });
+      expect(
+        screen.queryByTestId('program-quality-selector')
+      ).not.toBeInTheDocument();
+      await user.click(screen.getByText('Close'));
+
+      // Opening from ProgramSearchModal uses allChannelGroupByChannelId and shows all 3 variants
+      await user.click(screen.getByRole('button', { name: /Search Programs/i }));
+      await waitFor(() => {
+        expect(screen.getByTestId('program-search-modal')).toBeInTheDocument();
+      });
+      await user.click(screen.getByTestId('search-select-first'));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('program-detail-modal')).toBeInTheDocument();
+      });
+      expect(screen.getByTestId('program-quality-selector')).toBeInTheDocument();
+      expect(screen.getByTestId('quality-pill-101')).toBeInTheDocument();
+      expect(screen.getByTestId('quality-pill-102')).toBeInTheDocument();
+      expect(screen.getByTestId('quality-pill-103')).toBeInTheDocument();
+
+      // Selecting EPG-less variant 103 and recording still resolves epgSourceId=77 via allChannelGroupByChannelId
+      await user.click(screen.getByTestId('quality-pill-103'));
+      await user.click(screen.getByText('Record'));
+
+      await waitFor(() => {
+        expect(
+          screen.getByTestId('program-recording-modal')
+        ).toHaveAttribute('data-channel-id', '103');
+      });
+      expect(screen.getByTestId('program-recording-modal')).toHaveAttribute(
+        'data-epg-source-id',
+        '77'
+      );
+
+      // Close recording, detail, and search modals and confirm selectedFromAllChannels resets for subsequent GuideRow clicks
+      await user.click(
+        within(screen.getByTestId('program-recording-modal')).getByText('Close')
+      );
+      await user.click(
+        within(screen.getByTestId('program-detail-modal')).getByText('Close')
+      );
+      await user.click(screen.getByText('Close Search'));
+      await user.click(screen.getByTestId('guide-row-select'));
+      await waitFor(() => {
+        expect(screen.getByTestId('program-detail-modal')).toBeInTheDocument();
+      });
+      expect(
+        screen.queryByTestId('program-quality-selector')
+      ).not.toBeInTheDocument();
+    });
+
+    it('resolves epgSourceId from allChannelGroupByChannelId when grid filter isolates an EPG-less variant', async () => {
+      vi.useRealTimers();
+      setupVariantGuideMocks();
+      guideUtils.filterGuideChannels.mockImplementation(() => [h265Channel]);
+
+      const user = userEvent.setup({ delay: null });
+      render(<Guide />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId('guide-row')).toHaveLength(1);
+      });
+
+      await user.click(screen.getByTestId('guide-row-select'));
+      await waitFor(() => {
+        expect(screen.getByTestId('program-detail-modal')).toBeInTheDocument();
+      });
+      await user.click(screen.getByText('Record'));
+
+      await waitFor(() => {
+        expect(
+          screen.getByTestId('program-recording-modal')
+        ).toHaveAttribute('data-channel-id', '103');
+      });
+      expect(screen.getByTestId('program-recording-modal')).toHaveAttribute(
+        'data-epg-source-id',
+        '77'
+      );
     });
   });
 });

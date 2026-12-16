@@ -70,8 +70,8 @@ export function extractChannelQuality(channelName) {
     .replace(/\(\s*\)/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
-    .replace(/([-|:])(?:\s*[-|:])+/g, '$1')
-    .replace(/^[\s-|:]+|[\s-|:]+$/g, '')
+    .replace(/([|:-])(?:\s*[|:-])+/g, '$1')
+    .replace(/^[\s|:-]+|[\s|:-]+$/g, '')
     .replace(/\s+/g, ' ')
     .trim()
     .toLowerCase();
@@ -101,9 +101,14 @@ function getChannelEpgInfo(channel, tvgsById, epgs) {
   };
 }
 
+function toSortableChannelNumber(value) {
+  const num = Number(value);
+  return !Number.isFinite(num) || num <= 0 ? Infinity : num;
+}
+
 function compareChannelNumbers(aChannel, bChannel) {
-  const aNum = aChannel.channel_number || Infinity;
-  const bNum = bChannel.channel_number || Infinity;
+  const aNum = toSortableChannelNumber(aChannel.channel_number);
+  const bNum = toSortableChannelNumber(bChannel.channel_number);
   if (aNum !== bNum) return aNum - bNum;
   return 0;
 }
@@ -132,7 +137,11 @@ function disambiguateVariants(sortedItems) {
   const usedLabels = new Set();
   return sortedItems.map((item, idx) => {
     let qualityLabel = item.quality.label;
-    if ((baseCounts.get(qualityLabel) || 0) > 1 && item.quality.extraTag) {
+    if (
+      (baseCounts.get(qualityLabel) || 0) > 1 &&
+      item.quality.extraTag &&
+      qualityLabel !== item.quality.extraTag
+    ) {
       qualityLabel =
         qualityLabel === 'Std'
           ? item.quality.extraTag

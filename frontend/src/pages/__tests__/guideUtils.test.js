@@ -1713,5 +1713,45 @@ describe('guideUtils', () => {
       expect(groupedTie[0].variantChannelIds).toEqual([43, 44]);
       expect(groupedTie[0].canonicalChannel.id).toBe(43);
     });
+
+    it('avoids duplicate extraTag labels like VIP VIP and sorts non-numeric channel_number safely', () => {
+      const vip1 = {
+        id: 50,
+        uuid: 'u50',
+        name: 'Canal+ VIP',
+        channel_number: 'abc',
+        epg_data_id: 'epg-bein-1',
+      };
+      const vip2 = {
+        id: 51,
+        uuid: 'u51',
+        name: 'Canal+ VIP',
+        channel_number: '12',
+        epg_data_id: 'epg-bein-1',
+      };
+      const vip3 = {
+        id: 52,
+        uuid: 'u52',
+        name: 'Canal+ VIP',
+        channel_number: 0,
+        epg_data_id: 'epg-bein-1',
+      };
+
+      const grouped = guideUtils.groupGuideChannels(
+        [vip1, vip2, vip3],
+        tvgsById,
+        epgs
+      );
+      expect(grouped).toHaveLength(1);
+      expect(grouped[0].variants.map((v) => v.channel.id)).toEqual([51, 50, 52]);
+      expect(grouped[0].variants.map((v) => v.qualityLabel)).toEqual([
+        'VIP',
+        'VIP #abc',
+        'VIP #0',
+      ]);
+      expect(
+        grouped[0].variants.every((v) => !v.qualityLabel.includes('VIP VIP'))
+      ).toBe(true);
+    });
   });
 });

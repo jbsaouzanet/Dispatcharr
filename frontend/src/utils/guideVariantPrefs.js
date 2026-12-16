@@ -7,7 +7,7 @@ const isPlainObject = (value) =>
   value !== null && typeof value === 'object' && !Array.isArray(value);
 
 const isValidChannelId = (value) =>
-  typeof value === 'string' ||
+  (typeof value === 'string' && value.trim() !== '') ||
   (typeof value === 'number' && Number.isFinite(value));
 
 /**
@@ -34,13 +34,13 @@ export function loadPreferredVariants() {
     return {};
   }
 
-  const sanitized = {};
+  const sanitized = Object.create(null);
   for (const [key, value] of Object.entries(raw)) {
-    if (key && isValidChannelId(value)) {
+    if (key && key !== '__proto__' && isValidChannelId(value)) {
       sanitized[key] = value;
     }
   }
-  return sanitized;
+  return { ...sanitized };
 }
 
 /**
@@ -48,7 +48,12 @@ export function loadPreferredVariants() {
  */
 export function savePreferredVariant(currentMap, groupKey, channelId) {
   const base = isPlainObject(currentMap) ? currentMap : {};
-  if (typeof groupKey !== 'string' || !groupKey || !isValidChannelId(channelId)) {
+  if (
+    typeof groupKey !== 'string' ||
+    !groupKey ||
+    groupKey === '__proto__' ||
+    !isValidChannelId(channelId)
+  ) {
     return base;
   }
 

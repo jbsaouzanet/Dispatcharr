@@ -141,7 +141,8 @@ export default function ProgramRecordingModal({
                   existingRule.epg_source_id === '')
                   ? { epg_source_id: epgSourceId }
                   : {}),
-                ...(channelId &&
+                ...(channelId != null &&
+                channelId !== '' &&
                 (existingRule.channel_id == null ||
                   existingRule.channel_id === '')
                   ? { channel_id: Number(channelId) || channelId }
@@ -154,7 +155,7 @@ export default function ProgramRecordingModal({
                   title_mode: 'exact',
                   mode: 'all',
                   ...(epgSourceId ? { epg_source_id: epgSourceId } : {}),
-                  ...(channelId
+                  ...(channelId != null && channelId !== ''
                     ? { channel_id: Number(channelId) || channelId }
                     : {}),
                 }

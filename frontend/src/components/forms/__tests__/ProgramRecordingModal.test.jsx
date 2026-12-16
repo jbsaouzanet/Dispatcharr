@@ -387,5 +387,79 @@ describe('ProgramRecordingModal', () => {
       expect(parsed.epg_source_id).toBe(11);
       expect(parsed.mode).toBe('all');
     });
+
+    it('populates channel_id on new-rule drafts when channelId is provided', () => {
+      render(
+        <ProgramRecordingModal
+          {...defaultProps({ epgSourceId: 11, channelId: '103' })}
+        />
+      );
+      fireEvent.click(screen.getByText(/Customize rule/i));
+      const parsed = JSON.parse(
+        screen.getByTestId('editor-initial-rule').textContent
+      );
+      expect(parsed.channel_id).toBe(103);
+      expect(parsed.epg_source_id).toBe(11);
+    });
+
+    it('populates channel_id on an existingRule with null or empty channel_id', () => {
+      const { rerender } = render(
+        <ProgramRecordingModal
+          {...defaultProps({
+            existingRule: {
+              id: 1,
+              tvg_id: 'tvg-1',
+              title: 'Test Show',
+              channel_id: null,
+            },
+            channelId: 103,
+          })}
+        />
+      );
+      fireEvent.click(screen.getByText(/Customize rule/i));
+      let parsed = JSON.parse(
+        screen.getByTestId('editor-initial-rule').textContent
+      );
+      expect(parsed.channel_id).toBe(103);
+
+      rerender(
+        <ProgramRecordingModal
+          {...defaultProps({
+            existingRule: {
+              id: 1,
+              tvg_id: 'tvg-1',
+              title: 'Test Show',
+              channel_id: '',
+            },
+            channelId: 104,
+          })}
+        />
+      );
+      parsed = JSON.parse(
+        screen.getByTestId('editor-initial-rule').textContent
+      );
+      expect(parsed.channel_id).toBe(104);
+    });
+
+    it('retains existing non-empty channel_id on an existingRule', () => {
+      render(
+        <ProgramRecordingModal
+          {...defaultProps({
+            existingRule: {
+              id: 1,
+              tvg_id: 'tvg-1',
+              title: 'Test Show',
+              channel_id: 55,
+            },
+            channelId: 103,
+          })}
+        />
+      );
+      fireEvent.click(screen.getByText(/Customize rule/i));
+      const parsed = JSON.parse(
+        screen.getByTestId('editor-initial-rule').textContent
+      );
+      expect(parsed.channel_id).toBe(55);
+    });
   });
 });

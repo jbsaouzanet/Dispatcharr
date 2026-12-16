@@ -315,6 +315,7 @@ export default function ProgramDetailModal({
             {hasMultipleVariants && (
               <Group gap="xs" wrap="wrap" data-testid="program-quality-selector">
                 {safeVariants.map((v) => {
+                  if (!v?.channel) return null;
                   const isActive =
                     activeChannel?.id != null &&
                     String(v.channel.id) === String(activeChannel.id);

@@ -48,13 +48,24 @@ describe('guideVariantPrefs', () => {
     expect(writeStoredJSON).toHaveBeenCalledWith(GUIDE_PREFERRED_VARIANTS_KEY, next);
   });
 
-  it('ignores non-string groupKey or null/undefined channelId on save', () => {
+  it('ignores non-string groupKey or null/undefined/blank channelId on save', () => {
     const current = { 'canal+': 10 };
     expect(savePreferredVariant(current, null, 42)).toEqual(current);
     expect(savePreferredVariant(current, 123, 42)).toEqual(current);
     expect(savePreferredVariant(current, '', 42)).toEqual(current);
+    expect(savePreferredVariant(current, '__proto__', 42)).toEqual(current);
     expect(savePreferredVariant(current, 'bein sports 1', null)).toEqual(current);
     expect(savePreferredVariant(current, 'bein sports 1', undefined)).toEqual(current);
+    expect(savePreferredVariant(current, 'bein sports 1', '')).toEqual(current);
+    expect(savePreferredVariant(current, 'bein sports 1', '   ')).toEqual(current);
     expect(writeStoredJSON).not.toHaveBeenCalled();
+  });
+
+  it('rejects blank channelIds and __proto__ keys when loading preferredVariants', () => {
+    const raw = JSON.parse('{"__proto__": 99, "bein sports 1": 42, "blank": "", "spaces": "   "}');
+    readStoredJSON.mockReturnValueOnce(raw);
+    const loaded = loadPreferredVariants();
+    expect(loaded).toEqual({ 'bein sports 1': 42 });
+    expect(Object.prototype.hasOwnProperty.call(loaded, '__proto__')).toBe(false);
   });
 });

@@ -194,6 +194,7 @@ export default function TVChannelGuide({ startDate, endDate }) {
   const [now, setNow] = useState(getNow());
   const [selectedProgram, setSelectedProgram] = useState(null);
   const [selectedChannel, setSelectedChannel] = useState(null);
+  const [selectedFromAllChannels, setSelectedFromAllChannels] = useState(false);
   const [recordingForProgram, setRecordingForProgram] = useState(null);
   const [recordChoiceOpen, setRecordChoiceOpen] = useState(false);
   const [recordChoiceProgram, setRecordChoiceProgram] = useState(null);
@@ -459,15 +460,29 @@ export default function TVChannelGuide({ startDate, endDate }) {
       if (directSource != null && directSource !== '') {
         return directSource;
       }
+      const resolveEntrySource = (entry) => {
+        const epgDataId =
+          entry?.epgChannel?.epg_data_id ??
+          entry?.canonicalChannel?.epg_data_id;
+        return epgDataId ? tvgsById[epgDataId]?.epg_source ?? null : null;
+      };
       const groupEntry = getGroupEntryForChannel(channel);
-      const fallbackEpgDataId =
-        groupEntry?.epgChannel?.epg_data_id ??
-        groupEntry?.canonicalChannel?.epg_data_id;
-      return fallbackEpgDataId
-        ? tvgsById[fallbackEpgDataId]?.epg_source ?? null
-        : null;
+      const groupSource = resolveEntrySource(groupEntry);
+      if (groupSource != null && groupSource !== '') {
+        return groupSource;
+      }
+      if (channel.id != null) {
+        const allGroupEntry = allChannelGroupByChannelId.get(
+          String(channel.id)
+        );
+        const allGroupSource = resolveEntrySource(allGroupEntry);
+        if (allGroupSource != null && allGroupSource !== '') {
+          return allGroupSource;
+        }
+      }
+      return null;
     },
-    [getGroupEntryForChannel, tvgsById]
+    [getGroupEntryForChannel, allChannelGroupByChannelId, tvgsById]
   );
 
   const searchModalChannels = useMemo(
@@ -1304,6 +1319,7 @@ export default function TVChannelGuide({ startDate, endDate }) {
       event.stopPropagation();
       const baseChannel = channel || findChannelByTvgId(program.tvg_id);
       const groupEntry = getGroupEntryForChannel(baseChannel);
+      setSelectedFromAllChannels(false);
       setSelectedProgram(program);
       setSelectedChannel(groupEntry?.preferredChannel || baseChannel);
       setRecordingForProgram(recordingsByProgramId.get(program.id) || null);
@@ -1312,6 +1328,7 @@ export default function TVChannelGuide({ startDate, endDate }) {
   );
 
   const handleCloseModal = useCallback(() => {
+    setSelectedFromAllChannels(false);
     setSelectedProgram(null);
     setSelectedChannel(null);
     setRecordingForProgram(null);
@@ -2801,7 +2818,10 @@ export default function TVChannelGuide({ startDate, endDate }) {
         <ErrorBoundary inline>
           <Suspense fallback={<LoadingOverlay />}>
             {(() => {
-              const selectedGroupEntry = getGroupEntryForChannel(selectedChannel);
+              const selectedGroupEntry =
+                (selectedFromAllChannels && selectedChannel?.id != null
+                  ? allChannelGroupByChannelId.get(String(selectedChannel.id))
+                  : null) || getGroupEntryForChannel(selectedChannel);
               return (
                 <ProgramDetailModal
                   program={selectedProgram}
@@ -2867,7 +2887,11 @@ export default function TVChannelGuide({ startDate, endDate }) {
               onJumpToProgram={handleJumpToProgram}
               onSelectProgram={(program, channel) => {
                 const baseChannel = channel || findChannelByTvgId(program.tvg_id);
-                const groupEntry = getGroupEntryForChannel(baseChannel);
+                const groupEntry =
+                  (baseChannel?.id != null
+                    ? allChannelGroupByChannelId.get(String(baseChannel.id))
+                    : null) || getGroupEntryForChannel(baseChannel);
+                setSelectedFromAllChannels(true);
                 setSelectedProgram(program);
                 setSelectedChannel(groupEntry?.preferredChannel || baseChannel);
                 setRecordingForProgram(
@@ -2875,7 +2899,10 @@ export default function TVChannelGuide({ startDate, endDate }) {
                 );
               }}
               onRecordProgram={(program, channel) => {
-                const groupEntry = getGroupEntryForChannel(channel);
+                const groupEntry =
+                  (channel?.id != null
+                    ? allChannelGroupByChannelId.get(String(channel.id))
+                    : null) || getGroupEntryForChannel(channel);
                 openRecordChoice(
                   program,
                   groupEntry?.preferredChannel || channel
@@ -2902,6 +2929,7 @@ export default function TVChannelGuide({ startDate, endDate }) {
               onSelectProgram={(program, channel) => {
                 const baseChannel = channel || scheduleChannel;
                 const groupEntry = getGroupEntryForChannel(baseChannel);
+                setSelectedFromAllChannels(false);
                 setSelectedProgram(program);
                 setSelectedChannel(groupEntry?.preferredChannel || baseChannel);
                 setRecordingForProgram(

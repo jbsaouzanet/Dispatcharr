@@ -127,17 +127,9 @@ const GuideRow = React.memo(({ index, style, data }) => {
     return leftPx + widthPx > vpLeft && leftPx < vpRight;
   });
 
-  const logoTile = (
-    <Tooltip
-      label={channel.name}
-      position="right"
-      withArrow
-      openDelay={400}
-      disabled={hasVariants && menuOpen}
-      events={{ hover: true, focus: false, touch: false }}
-    >
-      <Box
-        className="channel-logo"
+  const logoBox = (
+    <Box
+      className="channel-logo"
         style={{
           flexShrink: 0,
           alignItems: 'center',
@@ -298,6 +290,18 @@ const GuideRow = React.memo(({ index, style, data }) => {
           </Tooltip>
         )}
       </Box>
+  );
+
+  const wrapWithLogoTooltip = (content) => (
+    <Tooltip
+      label={channel.name}
+      position="right"
+      withArrow
+      openDelay={400}
+      disabled={hasVariants && menuOpen}
+      events={{ hover: true, focus: false, touch: false }}
+    >
+      {content}
     </Tooltip>
   );
 
@@ -325,8 +329,9 @@ const GuideRow = React.memo(({ index, style, data }) => {
             shadow="md"
             withinPortal
             width={260}
+            zIndex={1100}
           >
-            <Popover.Target>{logoTile}</Popover.Target>
+            {wrapWithLogoTooltip(<Popover.Target>{logoBox}</Popover.Target>)}
             <Popover.Dropdown
               style={{
                 backgroundColor: '#18181B',
@@ -391,7 +396,7 @@ const GuideRow = React.memo(({ index, style, data }) => {
             </Popover.Dropdown>
           </Popover>
         ) : (
-          logoTile
+          wrapWithLogoTooltip(logoBox)
         )}
 
         <Box
