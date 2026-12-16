@@ -14,6 +14,337 @@ import {
 } from './dateTimeUtils.js';
 import API from '../api.js';
 
+const QUALITY_RESOLUTIONS = [
+  { regex: /\b(4k|uhd)\b/i, rank: 5 },
+  { regex: /\b(fhd|1080p)\b/i, rank: 4 },
+  { regex: /\b(hd|720p)\b/i, rank: 2 },
+  { regex: /\b(sd)\b/i, rank: 1 },
+];
+const CODEC_REGEX = /\b(h\.?265|hevc)\b/i;
+const EXTRA_TAG_REGEX = /\b(vip|backup|raw|50fps|60fps)\b/gi;
+const STRIP_QUALITY_TOKENS_REGEX =
+  /\b(4k|uhd|fhd|1080p|h\.?265|hevc|hd|720p|sd|vip|backup|raw|50fps|60fps)\b/gi;
+
+/**
+ * Extract quality label, rank, optional extraTag, and normalized baseName from a channel name.
+ */
+export function extractChannelQuality(channelName) {
+  const raw = String(channelName || '');
+
+  let resMatch = null;
+  let resRank = 0;
+  for (const entry of QUALITY_RESOLUTIONS) {
+    const match = raw.match(entry.regex);
+    if (match) {
+      resMatch = match[1].toUpperCase();
+      resRank = entry.rank;
+      break;
+    }
+  }
+
+  const codecRaw = raw.match(CODEC_REGEX)?.[1] ?? null;
+  const codecLabel = codecRaw
+    ? codecRaw.toUpperCase().replace(/^H\.265$/, 'H265')
+    : null;
+
+  const extraMatches = raw.match(EXTRA_TAG_REGEX) || [];
+  const uniqueExtras = [...new Set(extraMatches.map((m) => m.toUpperCase()))];
+  const extraTag = uniqueExtras.length > 0 ? uniqueExtras.join(' ') : null;
+
+  let rank = 0;
+  let label = extraTag || 'Std';
+  if (resMatch && codecLabel) {
+    rank = resRank + 0.5;
+    label = `${resMatch} ${codecLabel}`;
+  } else if (resMatch) {
+    rank = resRank;
+    label = resMatch;
+  } else if (codecLabel) {
+    rank = 3;
+    label = codecLabel;
+  }
+
+  const baseName = raw
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(STRIP_QUALITY_TOKENS_REGEX, ' ')
+    .replace(/\(\s*\)/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/([-|:])(?:\s*[-|:])+/g, '$1')
+    .replace(/^[\s-|:]+|[\s-|:]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+
+  return { label, rank, baseName, extraTag };
+}
+
+function getChannelEpgInfo(channel, tvgsById, epgs) {
+  const hasEpgId = channel.epg_data_id != null && channel.epg_data_id !== '';
+  const tvgRecord = hasEpgId ? tvgsById?.[channel.epg_data_id] : null;
+  const epgSource = tvgRecord?.epg_source
+    ? epgs?.[tvgRecord.epg_source]
+    : null;
+  const isDummy = epgSource?.source_type === 'dummy';
+  const regularTvgId =
+    !isDummy &&
+    tvgRecord?.tvg_id != null &&
+    String(tvgRecord.tvg_id).trim() !== ''
+      ? String(tvgRecord.tvg_id).trim()
+      : null;
+
+  return {
+    isDummy,
+    regularTvgId,
+    hasTvgRecord: Boolean(tvgRecord),
+    hasEpgId,
+  };
+}
+
+function compareCanonicalItems(a, b) {
+  if (a.hasTvgRecord !== b.hasTvgRecord) return b.hasTvgRecord ? 1 : -1;
+  if (a.hasEpgId !== b.hasEpgId) return b.hasEpgId ? 1 : -1;
+  const aLogo = Boolean(a.channel.logo_id);
+  const bLogo = Boolean(b.channel.logo_id);
+  if (aLogo !== bLogo) return bLogo ? 1 : -1;
+  if (b.quality.rank !== a.quality.rank) return b.quality.rank - a.quality.rank;
+  const numDiff =
+    (a.channel.channel_number || Infinity) -
+    (b.channel.channel_number || Infinity);
+  if (numDiff !== 0) return numDiff;
+  return a.order - b.order;
+}
+
+function disambiguateVariants(sortedItems) {
+  const baseCounts = new Map();
+  for (const item of sortedItems) {
+    baseCounts.set(
+      item.quality.label,
+      (baseCounts.get(item.quality.label) || 0) + 1
+    );
+  }
+
+  const usedLabels = new Set();
+  return sortedItems.map((item, idx) => {
+    let qualityLabel = item.quality.label;
+    if ((baseCounts.get(qualityLabel) || 0) > 1 && item.quality.extraTag) {
+      qualityLabel =
+        qualityLabel === 'Std'
+          ? item.quality.extraTag
+          : `${qualityLabel} ${item.quality.extraTag}`;
+    }
+
+    if (usedLabels.has(qualityLabel)) {
+      const chNum = item.channel.channel_number;
+      const numSuffix =
+        chNum != null && chNum !== '' ? `#${chNum}` : `#${idx + 1}`;
+      let candidate = `${qualityLabel} ${numSuffix}`;
+      let suffixCounter = idx + 1;
+      while (usedLabels.has(candidate)) {
+        candidate = `${qualityLabel} #${suffixCounter}`;
+        suffixCounter += 1;
+      }
+      qualityLabel = candidate;
+    }
+
+    usedLabels.add(qualityLabel);
+    return {
+      channel: item.channel,
+      qualityLabel,
+      qualityRank: item.quality.rank,
+    };
+  });
+}
+
+function buildGroupedEntry(items, groupKey, preferredVariants) {
+  const sortedItems = [...items].sort((a, b) => {
+    if (b.quality.rank !== a.quality.rank) return b.quality.rank - a.quality.rank;
+    if (a.hasTvgRecord !== b.hasTvgRecord) return b.hasTvgRecord ? 1 : -1;
+    if (a.hasEpgId !== b.hasEpgId) return b.hasEpgId ? 1 : -1;
+    const numDiff =
+      (a.channel.channel_number || Infinity) -
+      (b.channel.channel_number || Infinity);
+    if (numDiff !== 0) return numDiff;
+    return a.order - b.order;
+  });
+
+  const variants = disambiguateVariants(sortedItems);
+  const canonicalItem = [...sortedItems].sort(compareCanonicalItems)[0];
+  const canonicalChannel = canonicalItem.channel;
+  const epgItem =
+    sortedItems.find((i) => i.hasTvgRecord) ||
+    sortedItems.find((i) => i.hasEpgId) ||
+    canonicalItem;
+  const epgChannel = epgItem.channel;
+
+  const preferredId = preferredVariants?.[groupKey];
+  const preferredMatch =
+    preferredId != null
+      ? variants.find((v) => String(v.channel.id) === String(preferredId))
+      : null;
+  const preferredChannel = preferredMatch
+    ? preferredMatch.channel
+    : variants[0].channel;
+
+  return {
+    ...canonicalChannel,
+    isGroup: variants.length > 1,
+    groupKey,
+    canonicalChannel,
+    epgChannel,
+    preferredChannel,
+    variants,
+    variantChannelIds: variants.map((v) => v.channel.id),
+  };
+}
+
+/**
+ * Group quality/codec variants of the same logical channel into unified guide entries.
+ */
+export function groupGuideChannels(
+  channels,
+  tvgsById = {},
+  epgs = {},
+  options = {}
+) {
+  if (!Array.isArray(channels) || channels.length === 0) {
+    return [];
+  }
+
+  const { enabled = true, preferredVariants = {} } = options || {};
+
+  if (!enabled) {
+    return channels.map((channel, idx) => {
+      const quality = extractChannelQuality(channel.name);
+      const epgInfo = getChannelEpgInfo(channel, tvgsById, epgs);
+      const groupKey = `ch-${channel.id ?? channel.uuid ?? idx}`;
+      return buildGroupedEntry(
+        [{ channel, quality, ...epgInfo, order: idx }],
+        groupKey,
+        preferredVariants
+      );
+    });
+  }
+
+  const bucketsByBaseName = new Map();
+  const groupedItemsList = [];
+
+  channels.forEach((channel, idx) => {
+    const quality = extractChannelQuality(channel.name);
+    const epgInfo = getChannelEpgInfo(channel, tvgsById, epgs);
+    const item = { channel, quality, ...epgInfo, order: idx };
+
+    if (epgInfo.isDummy || !quality.baseName) {
+      const prefix = epgInfo.isDummy ? 'dummy' : 'ch';
+      const groupKey = `${prefix}-${channel.id ?? channel.uuid ?? idx}`;
+      groupedItemsList.push({
+        order: idx,
+        entry: buildGroupedEntry([item], groupKey, preferredVariants),
+      });
+      return;
+    }
+
+    if (!bucketsByBaseName.has(quality.baseName)) {
+      bucketsByBaseName.set(quality.baseName, []);
+    }
+    bucketsByBaseName.get(quality.baseName).push(item);
+  });
+
+  for (const [baseName, items] of bucketsByBaseName.entries()) {
+    const tvgBuckets = new Map();
+    const noTvgItems = [];
+
+    for (const item of items) {
+      if (item.regularTvgId) {
+        if (!tvgBuckets.has(item.regularTvgId)) {
+          tvgBuckets.set(item.regularTvgId, []);
+        }
+        tvgBuckets.get(item.regularTvgId).push(item);
+      } else {
+        noTvgItems.push(item);
+      }
+    }
+
+    if (tvgBuckets.size <= 1) {
+      groupedItemsList.push({
+        order: items[0].order,
+        entry: buildGroupedEntry(items, baseName, preferredVariants),
+      });
+    } else {
+      for (const [tvgId, bucketItems] of tvgBuckets.entries()) {
+        groupedItemsList.push({
+          order: bucketItems[0].order,
+          entry: buildGroupedEntry(
+            bucketItems,
+            `${baseName}::${tvgId}`,
+            preferredVariants
+          ),
+        });
+      }
+      if (noTvgItems.length > 0) {
+        groupedItemsList.push({
+          order: noTvgItems[0].order,
+          entry: buildGroupedEntry(
+            noTvgItems,
+            `${baseName}::no-epg`,
+            preferredVariants
+          ),
+        });
+      }
+    }
+  }
+
+  return groupedItemsList
+    .sort((a, b) => {
+      const numDiff =
+        (a.entry.canonicalChannel.channel_number || Infinity) -
+        (b.entry.canonicalChannel.channel_number || Infinity);
+      if (numDiff !== 0) return numDiff;
+      return a.order - b.order;
+    })
+    .map((item) => item.entry);
+}
+
+/**
+ * Resolve programs for each grouped channel row from its EPG-bearing or populated variants.
+ */
+export function mapGroupedProgramsByChannel(
+  programsByChannelId,
+  groupedChannels
+) {
+  const result = new Map();
+  if (!programsByChannelId?.size || !groupedChannels?.length) {
+    return result;
+  }
+
+  for (const entry of groupedChannels) {
+    const candidateIds = [];
+    if (entry.epgChannel?.id != null) {
+      candidateIds.push(entry.epgChannel.id);
+    }
+    if (Array.isArray(entry.variantChannelIds)) {
+      for (const id of entry.variantChannelIds) {
+        if (id != null && !candidateIds.includes(id)) {
+          candidateIds.push(id);
+        }
+      }
+    }
+    if (entry.id != null && !candidateIds.includes(entry.id)) {
+      candidateIds.push(entry.id);
+    }
+
+    for (const candidateId of candidateIds) {
+      const programs = programsByChannelId.get(candidateId);
+      if (Array.isArray(programs) && programs.length > 0) {
+        result.set(entry.id, [...programs]);
+        break;
+      }
+    }
+  }
+
+  return result;
+}
+
 export const PROGRAM_HEIGHT = 90;
 /** Layout constants */
 export const CHANNEL_WIDTH = 120; // Width of the channel/logo column

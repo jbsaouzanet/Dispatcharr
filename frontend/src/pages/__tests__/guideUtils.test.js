@@ -1282,4 +1282,383 @@ describe('guideUtils', () => {
       expect(API.evaluateSeriesRules).toHaveBeenCalledWith('tvg-1');
     });
   });
+
+  // ── extractChannelQuality ──────────────────────────────────────────────────
+
+  describe('extractChannelQuality', () => {
+    it('extracts SD quality and normalized baseName', () => {
+      const result = guideUtils.extractChannelQuality('beIN Sports 1 SD');
+      expect(result).toEqual({
+        label: 'SD',
+        rank: 1,
+        baseName: 'bein sports 1',
+        extraTag: null,
+      });
+    });
+
+    it('extracts combined FHD H265 quality with boost over FHD', () => {
+      const fhd = guideUtils.extractChannelQuality('beIN Sports 1 FHD');
+      const fhdH265 = guideUtils.extractChannelQuality(
+        'beIN Sports 1 FHD H265'
+      );
+
+      expect(fhdH265.label).toContain('FHD');
+      expect(fhdH265.label).toContain('H265');
+      expect(fhdH265.baseName).toBe('bein sports 1');
+      expect(fhdH265.rank).toBeGreaterThan(4);
+      expect(fhdH265.rank).toBeGreaterThan(fhd.rank);
+    });
+
+    it('extracts 4K and UHD with rank >= 5 and UHD H265 > UHD', () => {
+      const fourK = guideUtils.extractChannelQuality('beIN Sports 1 4K');
+      const uhd = guideUtils.extractChannelQuality('beIN Sports 1 UHD');
+      const uhdHevc = guideUtils.extractChannelQuality(
+        'beIN Sports 1 [UHD] [HEVC]'
+      );
+
+      expect(fourK.rank).toBeGreaterThanOrEqual(5);
+      expect(fourK.baseName).toBe('bein sports 1');
+      expect(uhd.rank).toBeGreaterThanOrEqual(5);
+      expect(uhd.baseName).toBe('bein sports 1');
+      expect(uhdHevc.rank).toBeGreaterThan(uhd.rank);
+      expect(uhdHevc.baseName).toBe('bein sports 1');
+    });
+
+    it('preserves channel numbers in baseName so distinct channels never merge', () => {
+      const ch1 = guideUtils.extractChannelQuality('beIN Sports 1 HD');
+      const ch2 = guideUtils.extractChannelQuality('beIN Sports 2 HD');
+      const rtl9 = guideUtils.extractChannelQuality('RTL 9 1080p');
+
+      expect(ch1.baseName).toBe('bein sports 1');
+      expect(ch2.baseName).toBe('bein sports 2');
+      expect(ch1.baseName).not.toBe(ch2.baseName);
+      expect(rtl9.baseName).toBe('rtl 9');
+      expect(rtl9.rank).toBe(4);
+    });
+
+    it('preserves country prefixes in baseName', () => {
+      const fr = guideUtils.extractChannelQuality('FR | Eurosport 1 HD');
+      const uk = guideUtils.extractChannelQuality('UK | Eurosport 1 HD');
+
+      expect(fr.baseName).toBe('fr | eurosport 1');
+      expect(uk.baseName).toBe('uk | eurosport 1');
+      expect(fr.baseName).not.toBe(uk.baseName);
+    });
+
+    it('extracts extraTag and strips bracket tags and dangling separators', () => {
+      const backup = guideUtils.extractChannelQuality(
+        'beIN Sports 1 - [HD] Backup'
+      );
+      expect(backup.label).toBe('HD');
+      expect(backup.rank).toBe(2);
+      expect(backup.extraTag).toBe('BACKUP');
+      expect(backup.baseName).toBe('bein sports 1');
+
+      const plain = guideUtils.extractChannelQuality('CNN International');
+      expect(plain.rank).toBe(0);
+      expect(plain.extraTag).toBeNull();
+      expect(plain.baseName).toBe('cnn international');
+    });
+  });
+
+  // ── groupGuideChannels & mapGroupedProgramsByChannel ──────────────────────
+
+  describe('groupGuideChannels & mapGroupedProgramsByChannel', () => {
+    const tvgsById = {
+      'epg-bein-1': { tvg_id: 'bein1.fr', epg_source: 'src-xml' },
+      'epg-bein-alt': { tvg_id: 'bein1.uk', epg_source: 'src-xml' },
+      'epg-dummy-1': { tvg_id: 'dummy-1', epg_source: 'src-dummy' },
+      'epg-dummy-2': { tvg_id: 'dummy-1', epg_source: 'src-dummy' },
+    };
+    const epgs = {
+      'src-xml': { id: 'src-xml', source_type: 'xmltv' },
+      'src-dummy': { id: 'src-dummy', source_type: 'dummy' },
+    };
+
+    it('merges quality variants sharing tvg_id and an EPG-less variant sorted highest-to-lowest rank', () => {
+      const sd = {
+        id: 1,
+        uuid: 'u1',
+        name: 'beIN Sports 1 SD',
+        channel_number: 101,
+        logo_id: 10,
+        epg_data_id: 'epg-bein-1',
+        channel_group_id: 5,
+      };
+      const hd = {
+        id: 2,
+        uuid: 'u2',
+        name: 'beIN Sports 1 HD',
+        channel_number: 102,
+        logo_id: 10,
+        epg_data_id: 'epg-bein-1',
+        channel_group_id: 5,
+      };
+      const fhd = {
+        id: 3,
+        uuid: 'u3',
+        name: 'beIN Sports 1 FHD',
+        channel_number: 103,
+        logo_id: 10,
+        epg_data_id: 'epg-bein-1',
+        channel_group_id: 5,
+      };
+      const h265NoEpg = {
+        id: 4,
+        uuid: 'u4',
+        name: 'beIN Sports 1 H265',
+        channel_number: 104,
+        logo_id: null,
+        epg_data_id: null,
+        channel_group_id: 5,
+      };
+      const uhd = {
+        id: 5,
+        uuid: 'u5',
+        name: 'beIN Sports 1 UHD',
+        channel_number: 105,
+        logo_id: 10,
+        epg_data_id: 'epg-bein-1',
+        channel_group_id: 5,
+      };
+
+      const grouped = guideUtils.groupGuideChannels(
+        [sd, hd, fhd, h265NoEpg, uhd],
+        tvgsById,
+        epgs,
+        {
+          enabled: true,
+          preferredVariants: { 'bein sports 1': 4 },
+        }
+      );
+
+      expect(grouped).toHaveLength(1);
+      const entry = grouped[0];
+      expect(entry.isGroup).toBe(true);
+      expect(entry.groupKey).toBe('bein sports 1');
+      expect(entry.variants.map((v) => v.channel.id)).toEqual([5, 3, 4, 2, 1]);
+      expect(entry.variants.map((v) => v.qualityLabel)).toEqual([
+        'UHD',
+        'FHD',
+        'H265',
+        'HD',
+        'SD',
+      ]);
+      expect(entry.canonicalChannel.id).toBe(5);
+      expect(entry.canonicalChannel.epg_data_id).toBe('epg-bein-1');
+      expect(entry.epgChannel.id).toBe(5);
+      expect(entry.preferredChannel.id).toBe(4);
+      expect(entry.variantChannelIds).toEqual([5, 3, 4, 2, 1]);
+    });
+
+    it('disambiguates duplicate quality labels within the same group', () => {
+      const hdPrimary = {
+        id: 10,
+        uuid: 'u10',
+        name: 'beIN Sports 1 HD',
+        channel_number: 10,
+        epg_data_id: 'epg-bein-1',
+      };
+      const hdBackup = {
+        id: 11,
+        uuid: 'u11',
+        name: 'beIN Sports 1 HD Backup',
+        channel_number: 11,
+        epg_data_id: 'epg-bein-1',
+      };
+
+      const grouped = guideUtils.groupGuideChannels(
+        [hdPrimary, hdBackup],
+        tvgsById,
+        epgs
+      );
+
+      expect(grouped).toHaveLength(1);
+      const labels = grouped[0].variants.map((v) => v.qualityLabel);
+      expect(new Set(labels).size).toBe(2);
+      expect(labels).toContain('HD');
+      expect(labels.some((l) => l.includes('BACKUP'))).toBe(true);
+
+      const hdFeed1 = {
+        id: 12,
+        uuid: 'u12',
+        name: 'Canal+ HD',
+        channel_number: 21,
+        epg_data_id: 'epg-bein-1',
+      };
+      const hdFeed2 = {
+        id: 13,
+        uuid: 'u13',
+        name: 'Canal+ HD',
+        channel_number: 22,
+        epg_data_id: 'epg-bein-1',
+      };
+      const groupedNoTag = guideUtils.groupGuideChannels(
+        [hdFeed1, hdFeed2],
+        tvgsById,
+        epgs
+      );
+      expect(groupedNoTag).toHaveLength(1);
+      expect(groupedNoTag[0].variants.map((v) => v.qualityLabel)).toEqual([
+        'HD',
+        'HD #22',
+      ]);
+    });
+
+    it('does not merge channels with different regular tvg_ids or dummy EPG sources', () => {
+      const fr = {
+        id: 1,
+        uuid: 'u1',
+        name: 'beIN Sports 1 HD',
+        channel_number: 1,
+        epg_data_id: 'epg-bein-1',
+      };
+      const uk = {
+        id: 2,
+        uuid: 'u2',
+        name: 'beIN Sports 1 FHD',
+        channel_number: 2,
+        epg_data_id: 'epg-bein-alt',
+      };
+
+      const regularSeparated = guideUtils.groupGuideChannels(
+        [fr, uk],
+        tvgsById,
+        epgs
+      );
+      expect(regularSeparated).toHaveLength(2);
+      expect(regularSeparated.every((e) => !e.isGroup)).toBe(true);
+      expect(regularSeparated[0].groupKey).not.toBe(
+        regularSeparated[1].groupKey
+      );
+
+      const dummy1 = {
+        id: 3,
+        uuid: 'ud1',
+        name: 'Sports Dummy HD',
+        channel_number: 3,
+        epg_data_id: 'epg-dummy-1',
+      };
+      const dummy2 = {
+        id: 4,
+        uuid: 'ud2',
+        name: 'Sports Dummy FHD',
+        channel_number: 4,
+        epg_data_id: 'epg-dummy-2',
+      };
+
+      const dummySeparated = guideUtils.groupGuideChannels(
+        [dummy1, dummy2],
+        tvgsById,
+        epgs
+      );
+      expect(dummySeparated).toHaveLength(2);
+      expect(dummySeparated.every((e) => !e.isGroup)).toBe(true);
+      expect(dummySeparated[0].groupKey).not.toBe(dummySeparated[1].groupKey);
+    });
+
+    it('returns one ungrouped entry per channel when enabled is false', () => {
+      const ch1 = {
+        id: 1,
+        uuid: 'u1',
+        name: 'beIN Sports 1 HD',
+        channel_number: 1,
+        epg_data_id: 'epg-bein-1',
+      };
+      const ch2 = {
+        id: 2,
+        uuid: 'u2',
+        name: 'beIN Sports 1 FHD',
+        channel_number: 2,
+        epg_data_id: 'epg-bein-1',
+      };
+
+      const ungrouped = guideUtils.groupGuideChannels(
+        [ch1, ch2],
+        tvgsById,
+        epgs,
+        { enabled: false }
+      );
+
+      expect(ungrouped).toHaveLength(2);
+      expect(ungrouped[0].variants).toHaveLength(1);
+      expect(ungrouped[0].isGroup).toBe(false);
+      expect(ungrouped[1].variants).toHaveLength(1);
+      expect(ungrouped[1].isGroup).toBe(false);
+    });
+
+    it('mapGroupedProgramsByChannel resolves programs from EPG-bearing variant when other variants lack EPG', () => {
+      const uhdNoEpg = {
+        id: 10,
+        uuid: 'u10',
+        name: 'beIN Sports 1 UHD',
+        channel_number: 10,
+        logo_id: null,
+        epg_data_id: null,
+      };
+      const hdWithEpg = {
+        id: 11,
+        uuid: 'u11',
+        name: 'beIN Sports 1 HD',
+        channel_number: 11,
+        logo_id: 20,
+        epg_data_id: 'epg-bein-1',
+      };
+
+      const grouped = guideUtils.groupGuideChannels(
+        [uhdNoEpg, hdWithEpg],
+        tvgsById,
+        epgs
+      );
+      expect(grouped).toHaveLength(1);
+      expect(grouped[0].canonicalChannel.id).toBe(11);
+      expect(grouped[0].variants[0].channel.id).toBe(10);
+
+      const samplePrograms = [
+        { id: 99, title: 'Live Match', tvg_id: 'bein1.fr' },
+      ];
+      const programsByChannelId = new Map([[11, samplePrograms]]);
+
+      const mapped = guideUtils.mapGroupedProgramsByChannel(
+        programsByChannelId,
+        grouped
+      );
+
+      expect(mapped.get(11)).toEqual(samplePrograms);
+
+      // Also verify fallback when canonicalChannel lacks programs in map but another variant has them
+      const programsOnVariant = new Map([[10, samplePrograms]]);
+      const mappedFallback = guideUtils.mapGroupedProgramsByChannel(
+        programsOnVariant,
+        grouped
+      );
+      expect(mappedFallback.get(11)).toEqual(samplePrograms);
+
+      expect(
+        guideUtils.mapGroupedProgramsByChannel(new Map(), grouped).size
+      ).toBe(0);
+    });
+
+    it('keeps cross-country channels without EPG separate when baseName differs', () => {
+      const fr = {
+        id: 30,
+        uuid: 'u30',
+        name: 'FR | Eurosport 1 HD',
+        channel_number: 30,
+        epg_data_id: null,
+      };
+      const uk = {
+        id: 31,
+        uuid: 'u31',
+        name: 'UK | Eurosport 1 HD',
+        channel_number: 31,
+        epg_data_id: null,
+      };
+
+      const grouped = guideUtils.groupGuideChannels([fr, uk], tvgsById, epgs);
+      expect(grouped).toHaveLength(2);
+      expect(grouped[0].isGroup).toBe(false);
+      expect(grouped[1].isGroup).toBe(false);
+    });
+  });
 });
