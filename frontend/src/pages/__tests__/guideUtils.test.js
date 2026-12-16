@@ -1660,5 +1660,58 @@ describe('guideUtils', () => {
       expect(grouped[0].isGroup).toBe(false);
       expect(grouped[1].isGroup).toBe(false);
     });
+
+    it('preserves input order when channels lack channel_number (including mixed dummy and regular channels)', () => {
+      const regularFirst = {
+        id: 40,
+        uuid: 'u40',
+        name: 'Alpha Channel HD',
+        channel_number: null,
+        epg_data_id: 'epg-bein-1',
+      };
+      const dummyMiddle = {
+        id: 41,
+        uuid: 'u41',
+        name: 'Beta Dummy HD',
+        channel_number: undefined,
+        epg_data_id: 'epg-dummy-1',
+      };
+      const regularLast = {
+        id: 42,
+        uuid: 'u42',
+        name: 'Gamma Channel HD',
+        channel_number: 0,
+        epg_data_id: 'epg-bein-1',
+      };
+
+      const grouped = guideUtils.groupGuideChannels(
+        [regularFirst, dummyMiddle, regularLast],
+        tvgsById,
+        epgs
+      );
+      expect(grouped.map((g) => g.id)).toEqual([40, 41, 42]);
+
+      const tieA = {
+        id: 43,
+        uuid: 'u43',
+        name: 'Delta HD',
+        channel_number: null,
+        epg_data_id: 'epg-bein-1',
+      };
+      const tieB = {
+        id: 44,
+        uuid: 'u44',
+        name: 'Delta HD',
+        channel_number: null,
+        epg_data_id: 'epg-bein-1',
+      };
+      const groupedTie = guideUtils.groupGuideChannels(
+        [tieA, tieB],
+        tvgsById,
+        epgs
+      );
+      expect(groupedTie[0].variantChannelIds).toEqual([43, 44]);
+      expect(groupedTie[0].canonicalChannel.id).toBe(43);
+    });
   });
 });

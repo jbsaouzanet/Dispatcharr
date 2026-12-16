@@ -101,6 +101,13 @@ function getChannelEpgInfo(channel, tvgsById, epgs) {
   };
 }
 
+function compareChannelNumbers(aChannel, bChannel) {
+  const aNum = aChannel.channel_number || Infinity;
+  const bNum = bChannel.channel_number || Infinity;
+  if (aNum !== bNum) return aNum - bNum;
+  return 0;
+}
+
 function compareCanonicalItems(a, b) {
   if (a.hasTvgRecord !== b.hasTvgRecord) return b.hasTvgRecord ? 1 : -1;
   if (a.hasEpgId !== b.hasEpgId) return b.hasEpgId ? 1 : -1;
@@ -108,9 +115,7 @@ function compareCanonicalItems(a, b) {
   const bLogo = Boolean(b.channel.logo_id);
   if (aLogo !== bLogo) return bLogo ? 1 : -1;
   if (b.quality.rank !== a.quality.rank) return b.quality.rank - a.quality.rank;
-  const numDiff =
-    (a.channel.channel_number || Infinity) -
-    (b.channel.channel_number || Infinity);
+  const numDiff = compareChannelNumbers(a.channel, b.channel);
   if (numDiff !== 0) return numDiff;
   return a.order - b.order;
 }
@@ -161,9 +166,7 @@ function buildGroupedEntry(items, groupKey, preferredVariants) {
     if (b.quality.rank !== a.quality.rank) return b.quality.rank - a.quality.rank;
     if (a.hasTvgRecord !== b.hasTvgRecord) return b.hasTvgRecord ? 1 : -1;
     if (a.hasEpgId !== b.hasEpgId) return b.hasEpgId ? 1 : -1;
-    const numDiff =
-      (a.channel.channel_number || Infinity) -
-      (b.channel.channel_number || Infinity);
+    const numDiff = compareChannelNumbers(a.channel, b.channel);
     if (numDiff !== 0) return numDiff;
     return a.order - b.order;
   });
@@ -296,9 +299,10 @@ export function groupGuideChannels(
 
   return groupedItemsList
     .sort((a, b) => {
-      const numDiff =
-        (a.entry.canonicalChannel.channel_number || Infinity) -
-        (b.entry.canonicalChannel.channel_number || Infinity);
+      const numDiff = compareChannelNumbers(
+        a.entry.canonicalChannel,
+        b.entry.canonicalChannel
+      );
       if (numDiff !== 0) return numDiff;
       return a.order - b.order;
     })
