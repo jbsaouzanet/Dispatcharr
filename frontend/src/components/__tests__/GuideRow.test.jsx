@@ -35,11 +35,43 @@ vi.mock('lucide-react', async (importOriginal) => {
 
 // Mock Mantine components
 vi.mock('@mantine/core', async () => {
+  const React = await import('react');
+  const PopoverContext = React.createContext(false);
+  const Popover = Object.assign(
+    ({ opened, children }) => (
+      <PopoverContext.Provider value={Boolean(opened)}>
+        {children}
+      </PopoverContext.Provider>
+    ),
+    {
+      Target: ({ children }) => children,
+      Dropdown: ({ children }) => {
+        const opened = React.useContext(PopoverContext);
+        return opened ? (
+          <div data-testid="popover-dropdown">{children}</div>
+        ) : null;
+      },
+    }
+  );
+
   return {
     Box: ({ children, ...props }) => <div {...props}>{children}</div>,
     Flex: ({ children, ...props }) => <div {...props}>{children}</div>,
-    Text: ({ children, ...props }) => <div {...props}>{children}</div>,
+    Text: ({ children, truncate, ...props }) => (
+      <div data-truncate={truncate ? 'true' : undefined} {...props}>
+        {children}
+      </div>
+    ),
     Tooltip: ({ children }) => children,
+    Badge: ({ children, ...props }) => <span {...props}>{children}</span>,
+    Stack: ({ children, ...props }) => <div {...props}>{children}</div>,
+    Group: ({ children, ...props }) => <div {...props}>{children}</div>,
+    UnstyledButton: ({ children, ...props }) => (
+      <button type="button" {...props}>
+        {children}
+      </button>
+    ),
+    Popover,
   };
 });
 
@@ -459,9 +491,7 @@ describe('GuideRow', () => {
         timelineStartMs: new Date('2024-01-01T00:00:00Z').getTime(),
       };
 
-      const { container } = render(
-        <GuideRow index={0} style={mockStyle} data={data} />
-      );
+      render(<GuideRow index={0} style={mockStyle} data={data} />);
 
       const visiblePlaceholders = screen.getAllByText('No program data');
 
@@ -479,9 +509,7 @@ describe('GuideRow', () => {
         timelineStartMs: new Date('2024-01-01T00:00:00Z').getTime(),
       };
 
-      const { container } = render(
-        <GuideRow index={0} style={mockStyle} data={data} />
-      );
+      render(<GuideRow index={0} style={mockStyle} data={data} />);
 
       const visiblePlaceholders = screen.getAllByText('No program data');
 
@@ -717,6 +745,196 @@ describe('GuideRow', () => {
 
       // Should not cause additional renders due to React.memo
       expect(mockData.renderProgram.mock.calls.length).toBe(renderCount);
+    });
+
+    it('calls handleChannelScheduleClick without triggering handleLogoClick', () => {
+      const handleChannelScheduleClick = vi.fn();
+      const data = {
+        ...mockData,
+        handleChannelScheduleClick,
+      };
+
+      render(<GuideRow index={0} style={mockStyle} data={data} />);
+
+      const btn = screen.getByRole('button', {
+        name: `7-day schedule for ${mockChannel.name}`,
+      });
+      fireEvent.click(btn);
+
+      expect(handleChannelScheduleClick).toHaveBeenCalledTimes(1);
+      expect(handleChannelScheduleClick).toHaveBeenCalledWith(
+        mockChannel,
+        expect.any(Object)
+      );
+      expect(mockData.handleLogoClick).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Channel Quality Variants', () => {
+    const uhdChannel = {
+      id: 'ch-uhd',
+      name: 'beIN Sports 1 UHD',
+      channel_number: '101',
+      logo_id: 'logo-1',
+    };
+    const fhdChannel = {
+      id: 'ch-fhd',
+      name: 'beIN Sports 1 FHD',
+      channel_number: '102',
+      logo_id: 'logo-1',
+    };
+    const sdChannel = {
+      id: 'ch-sd',
+      name: 'beIN Sports 1 SD',
+      channel_number: '103',
+      logo_id: 'logo-1',
+    };
+
+    const groupedChannel = {
+      ...uhdChannel,
+      isGroup: true,
+      preferredChannel: fhdChannel,
+      variants: [
+        { channel: uhdChannel, qualityLabel: 'UHD', qualityRank: 5 },
+        { channel: fhdChannel, qualityLabel: 'FHD', qualityRank: 4 },
+        { channel: sdChannel, qualityLabel: 'SD', qualityRank: 1 },
+      ],
+    };
+
+    it('renders no variant-count-badge and calls handleLogoClick directly for ungrouped channels', () => {
+      render(<GuideRow index={0} style={mockStyle} data={mockData} />);
+
+      expect(
+        screen.queryByTestId('variant-count-badge')
+      ).not.toBeInTheDocument();
+
+      const logo = screen.getByAltText('Test Channel').closest('.channel-logo');
+      fireEvent.click(logo);
+
+      expect(mockData.handleLogoClick).toHaveBeenCalledTimes(1);
+      expect(mockData.handleLogoClick).toHaveBeenCalledWith(
+        mockChannel,
+        expect.any(Object)
+      );
+      expect(screen.queryByTestId('popover-dropdown')).not.toBeInTheDocument();
+    });
+
+    it('renders no variant-count-badge when variants has length 1', () => {
+      const singleVariantChannel = {
+        ...mockChannel,
+        isGroup: false,
+        preferredChannel: mockChannel,
+        variants: [{ channel: mockChannel, qualityLabel: 'HD', qualityRank: 2 }],
+      };
+      const data = {
+        ...mockData,
+        filteredChannels: [singleVariantChannel],
+      };
+
+      render(<GuideRow index={0} style={mockStyle} data={data} />);
+
+      expect(
+        screen.queryByTestId('variant-count-badge')
+      ).not.toBeInTheDocument();
+
+      const logo = screen.getByAltText('Test Channel').closest('.channel-logo');
+      fireEvent.click(logo);
+
+      expect(mockData.handleLogoClick).toHaveBeenCalledWith(
+        singleVariantChannel,
+        expect.any(Object)
+      );
+    });
+
+    it('renders badge and opens quality popover on logo click for grouped channel, then plays selected variant', () => {
+      const data = {
+        ...mockData,
+        filteredChannels: [groupedChannel],
+        programsByChannelId: new Map([[groupedChannel.id, []]]),
+      };
+
+      render(<GuideRow index={0} style={mockStyle} data={data} />);
+
+      const badge = screen.getByTestId('variant-count-badge');
+      expect(badge).toBeInTheDocument();
+      expect(badge).toHaveTextContent('3x');
+      expect(screen.queryByTestId('popover-dropdown')).not.toBeInTheDocument();
+
+      const logo = screen
+        .getByAltText('beIN Sports 1 UHD')
+        .closest('.channel-logo');
+      fireEvent.click(logo);
+
+      expect(mockData.handleLogoClick).not.toHaveBeenCalled();
+      expect(screen.getByTestId('popover-dropdown')).toBeInTheDocument();
+      expect(screen.getByTestId('variant-option-ch-uhd')).toHaveTextContent(
+        'UHD'
+      );
+      expect(screen.getByTestId('variant-option-ch-fhd')).toHaveTextContent(
+        'FHD'
+      );
+      expect(screen.getByTestId('variant-option-ch-sd')).toHaveTextContent(
+        'SD'
+      );
+
+      fireEvent.click(screen.getByTestId('variant-option-ch-sd'));
+
+      expect(mockData.handleLogoClick).toHaveBeenCalledTimes(1);
+      expect(mockData.handleLogoClick).toHaveBeenCalledWith(
+        sdChannel,
+        expect.any(Object),
+        groupedChannel
+      );
+      expect(screen.queryByTestId('popover-dropdown')).not.toBeInTheDocument();
+    });
+
+    it('marks the active/preferred variant matching preferredChannel.id', () => {
+      const data = {
+        ...mockData,
+        filteredChannels: [groupedChannel],
+        programsByChannelId: new Map([[groupedChannel.id, []]]),
+      };
+
+      render(<GuideRow index={0} style={mockStyle} data={data} />);
+
+      const logo = screen
+        .getByAltText('beIN Sports 1 UHD')
+        .closest('.channel-logo');
+      fireEvent.click(logo);
+
+      const uhdOption = screen.getByTestId('variant-option-ch-uhd');
+      const fhdOption = screen.getByTestId('variant-option-ch-fhd');
+      const sdOption = screen.getByTestId('variant-option-ch-sd');
+
+      expect(fhdOption).toHaveAttribute('data-active', 'true');
+      expect(fhdOption).toHaveAttribute('aria-current', 'true');
+      expect(uhdOption).not.toHaveAttribute('data-active', 'true');
+      expect(sdOption).not.toHaveAttribute('data-active', 'true');
+    });
+
+    it('does not open quality popover when 7-day schedule button is clicked on a grouped channel', () => {
+      const handleChannelScheduleClick = vi.fn();
+      const data = {
+        ...mockData,
+        filteredChannels: [groupedChannel],
+        programsByChannelId: new Map([[groupedChannel.id, []]]),
+        handleChannelScheduleClick,
+      };
+
+      render(<GuideRow index={0} style={mockStyle} data={data} />);
+
+      const scheduleBtn = screen.getByRole('button', {
+        name: `7-day schedule for ${groupedChannel.name}`,
+      });
+      fireEvent.click(scheduleBtn);
+
+      expect(handleChannelScheduleClick).toHaveBeenCalledTimes(1);
+      expect(handleChannelScheduleClick).toHaveBeenCalledWith(
+        groupedChannel,
+        expect.any(Object)
+      );
+      expect(screen.queryByTestId('popover-dropdown')).not.toBeInTheDocument();
+      expect(mockData.handleLogoClick).not.toHaveBeenCalled();
     });
   });
 });
