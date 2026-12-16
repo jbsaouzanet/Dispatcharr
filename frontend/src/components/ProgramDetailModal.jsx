@@ -10,6 +10,7 @@ import {
   Stack,
   Text,
   Title,
+  Tooltip,
 } from '@mantine/core';
 import { Calendar, Video } from 'lucide-react';
 import API from '../api';
@@ -66,11 +67,35 @@ function formatCredits(actors) {
 export default function ProgramDetailModal({
   program,
   channel,
+  variants = [],
+  preferredChannelId,
+  onSelectVariant,
+  recording = null,
   opened,
   onClose,
   onRecord,
 }) {
   const [detailData, setDetailData] = useState(null);
+
+  const safeVariants = Array.isArray(variants) ? variants : [];
+  const initialChannelId =
+    preferredChannelId ?? channel?.id ?? safeVariants[0]?.channel?.id ?? null;
+  const [activeChannelId, setActiveChannelId] = useState(initialChannelId);
+
+  useEffect(() => {
+    if (opened) {
+      setActiveChannelId(initialChannelId);
+    }
+  }, [opened, initialChannelId]);
+
+  const activeChannel =
+    (activeChannelId != null
+      ? safeVariants.find(
+          (v) => v?.channel && String(v.channel.id) === String(activeChannelId)
+        )?.channel
+      : null) || channel;
+
+  const hasMultipleVariants = safeVariants.length > 1;
 
   const showVideo = useVideoStore((s) => s.showVideo);
   const env_mode = useSettingsStore((s) => s.environment.env_mode);
@@ -105,16 +130,16 @@ export default function ProgramDetailModal({
   }, [opened, program?.id]);
 
   const handleWatchLive = useCallback(() => {
-    if (!channel) return;
-    showVideo(getShowVideoUrl(channel, env_mode), 'live', {
-      name: channel.name,
+    if (!activeChannel) return;
+    showVideo(getShowVideoUrl(activeChannel, env_mode), 'live', {
+      name: activeChannel.name,
     });
     onClose();
-  }, [channel, env_mode, showVideo, onClose]);
+  }, [activeChannel, env_mode, showVideo, onClose]);
 
   const handleRecord = useCallback(() => {
-    if (onRecord) onRecord(program);
-  }, [onRecord, program]);
+    if (onRecord) onRecord(program, activeChannel);
+  }, [onRecord, program, activeChannel]);
 
   if (!program) return null;
 
@@ -149,15 +174,32 @@ export default function ProgramDetailModal({
   const programStart = initializeTime(program.start_time || program.startMs);
   const programEnd = initializeTime(program.end_time || program.endMs);
 
+  const recordingVariant =
+    recording?.channel != null
+      ? safeVariants.find(
+          (v) =>
+            v?.channel && String(v.channel.id) === String(recording.channel)
+        )
+      : null;
+  const scheduledVariantName =
+    recording &&
+    recording.channel != null &&
+    activeChannel?.id != null &&
+    String(recording.channel) !== String(activeChannel.id)
+      ? recordingVariant?.channel?.name || recording.channel_name || null
+      : null;
+
   return (
     <Modal
       opened={opened}
       onClose={onClose}
       title={
-        channel ? (
+        activeChannel ? (
           <Text size="sm" fw={600} c="white">
-            {channel.channel_number ? `${channel.channel_number} - ` : ''}
-            {channel.name}
+            {activeChannel.channel_number
+              ? `${activeChannel.channel_number} - `
+              : ''}
+            {activeChannel.name}
           </Text>
         ) : null
       }
@@ -270,8 +312,51 @@ export default function ProgramDetailModal({
               </Group>
             </Stack>
 
+            {hasMultipleVariants && (
+              <Group gap="xs" wrap="wrap" data-testid="program-quality-selector">
+                {safeVariants.map((v) => {
+                  const isActive =
+                    activeChannel?.id != null &&
+                    String(v.channel.id) === String(activeChannel.id);
+                  const tooltipLabel = `${
+                    v.channel.channel_number
+                      ? `${v.channel.channel_number} - `
+                      : ''
+                  }${v.channel.name}`;
+                  return (
+                    <Tooltip
+                      key={v.channel.id}
+                      label={tooltipLabel}
+                      withArrow
+                      zIndex={10000}
+                    >
+                      <Button
+                        size="compact-xs"
+                        variant={isActive ? 'filled' : 'outline'}
+                        color={isActive ? 'blue' : 'gray'}
+                        aria-pressed={isActive}
+                        data-testid={`quality-pill-${v.channel.id}`}
+                        onClick={() => {
+                          setActiveChannelId(v.channel.id);
+                          onSelectVariant?.(v.channel);
+                        }}
+                      >
+                        {v.qualityLabel}
+                      </Button>
+                    </Tooltip>
+                  );
+                })}
+              </Group>
+            )}
+
+            {scheduledVariantName && (
+              <Text size="xs" c="dimmed">
+                Scheduled on {scheduledVariantName}
+              </Text>
+            )}
+
             <Group gap="sm">
-              {program.isLive && channel && (
+              {program.isLive && activeChannel && (
                 <Button
                   leftSection={<Video size={14} />}
                   variant="filled"

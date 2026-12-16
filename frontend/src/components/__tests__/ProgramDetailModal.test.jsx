@@ -4,6 +4,7 @@ import ProgramDetailModal from '../ProgramDetailModal';
 import API from '../../api';
 import useVideoStore from '../../store/useVideoStore';
 import useSettingsStore from '../../store/settings';
+import { getShowVideoUrl } from '../../utils/cards/RecordingCardUtils.js';
 
 vi.mock('../../api');
 vi.mock('../../store/useVideoStore');
@@ -33,6 +34,21 @@ vi.mock('../../utils/guideUtils', () => ({
   }),
 }));
 
+const MANTINE_ONLY_PROPS = new Set([
+  'leftSection',
+  'variant',
+  'color',
+  'size',
+  'gap',
+  'wrap',
+  'justify',
+]);
+
+const pickDomProps = (props) =>
+  Object.fromEntries(
+    Object.entries(props).filter(([k]) => !MANTINE_ONLY_PROPS.has(k))
+  );
+
 vi.mock('@mantine/core', async () => {
   const actual = await vi.importActual('@mantine/core');
   return {
@@ -47,19 +63,26 @@ vi.mock('@mantine/core', async () => {
           {children}
         </div>
       ) : null,
-    Stack: ({ children }) => <div>{children}</div>,
+    Stack: ({ children, ...props }) => (
+      <div {...pickDomProps(props)}>{children}</div>
+    ),
     Flex: ({ children }) => <div>{children}</div>,
-    Group: ({ children }) => <div>{children}</div>,
+    Group: ({ children, ...props }) => (
+      <div {...pickDomProps(props)}>{children}</div>
+    ),
     Text: ({ children }) => <span>{children}</span>,
     Title: ({ children }) => <h3>{children}</h3>,
+    Tooltip: ({ children }) => children,
     Badge: ({ children, component, href }) =>
       component === 'a' ? (
         <a href={href}>{children}</a>
       ) : (
         <span>{children}</span>
       ),
-    Button: ({ children, onClick }) => (
-      <button onClick={onClick}>{children}</button>
+    Button: ({ children, onClick, ...props }) => (
+      <button onClick={onClick} {...pickDomProps(props)}>
+        {children}
+      </button>
     ),
     Image: ({ src }) => <img src={src} alt="" />,
     Divider: () => <hr />,
@@ -299,7 +322,7 @@ describe('ProgramDetailModal', () => {
     );
 
     fireEvent.click(screen.getByText('Record'));
-    expect(onRecord).toHaveBeenCalledWith(baseProgram);
+    expect(onRecord).toHaveBeenCalledWith(baseProgram, baseChannel);
   });
 
   it('fetches program detail on open', async () => {
@@ -445,6 +468,168 @@ describe('ProgramDetailModal', () => {
         'href',
         'https://www.imdb.com/title/tt0903747'
       );
+    });
+  });
+
+  describe('Quality variant selector', () => {
+    const uhdChannel = {
+      id: 101,
+      name: 'beIN Sports 1 UHD',
+      channel_number: 101,
+    };
+    const h265Channel = {
+      id: 102,
+      name: 'beIN Sports 1 H265',
+      channel_number: 102,
+    };
+    const variants = [
+      { channel: uhdChannel, qualityLabel: 'UHD', qualityRank: 5 },
+      { channel: h265Channel, qualityLabel: 'H265', qualityRank: 3 },
+    ];
+
+    it('does not render quality selector when variants is omitted or has 1 entry', () => {
+      const showVideoMock = vi.fn();
+      useVideoStore.mockImplementation((selector) =>
+        selector({ showVideo: showVideoMock })
+      );
+      const onRecord = vi.fn();
+
+      const { rerender } = render(
+        <ProgramDetailModal
+          program={baseProgram}
+          channel={baseChannel}
+          opened={true}
+          onClose={vi.fn()}
+          onRecord={onRecord}
+        />
+      );
+
+      expect(
+        screen.queryByTestId('program-quality-selector')
+      ).not.toBeInTheDocument();
+      expect(screen.getByTestId('modal-title')).toHaveTextContent('4 - AMC');
+
+      rerender(
+        <ProgramDetailModal
+          program={baseProgram}
+          channel={baseChannel}
+          variants={[{ channel: baseChannel, qualityLabel: 'HD', qualityRank: 2 }]}
+          opened={true}
+          onClose={vi.fn()}
+          onRecord={onRecord}
+        />
+      );
+
+      expect(
+        screen.queryByTestId('program-quality-selector')
+      ).not.toBeInTheDocument();
+      expect(screen.getByTestId('modal-title')).toHaveTextContent('4 - AMC');
+
+      fireEvent.click(screen.getByText('Watch Live'));
+      expect(getShowVideoUrl).toHaveBeenCalledWith(baseChannel, 'production');
+      expect(showVideoMock).toHaveBeenCalledWith('http://video.test', 'live', {
+        name: 'AMC',
+      });
+
+      fireEvent.click(screen.getByText('Record'));
+      expect(onRecord).toHaveBeenCalledWith(baseProgram, baseChannel);
+    });
+
+    it('renders quality pills, preselects preferredChannelId, and watches live with the active variant', () => {
+      const showVideoMock = vi.fn();
+      useVideoStore.mockImplementation((selector) =>
+        selector({ showVideo: showVideoMock })
+      );
+
+      render(
+        <ProgramDetailModal
+          program={baseProgram}
+          channel={uhdChannel}
+          variants={variants}
+          preferredChannelId={102}
+          opened={true}
+          onClose={vi.fn()}
+          onRecord={vi.fn()}
+        />
+      );
+
+      expect(
+        screen.getByTestId('program-quality-selector')
+      ).toBeInTheDocument();
+      const uhdPill = screen.getByTestId('quality-pill-101');
+      const h265Pill = screen.getByTestId('quality-pill-102');
+      expect(uhdPill).toHaveTextContent('UHD');
+      expect(uhdPill).toHaveAttribute('aria-pressed', 'false');
+      expect(h265Pill).toHaveTextContent('H265');
+      expect(h265Pill).toHaveAttribute('aria-pressed', 'true');
+      expect(screen.getByTestId('modal-title')).toHaveTextContent(
+        '102 - beIN Sports 1 H265'
+      );
+
+      fireEvent.click(screen.getByText('Watch Live'));
+      expect(getShowVideoUrl).toHaveBeenCalledWith(h265Channel, 'production');
+      expect(showVideoMock).toHaveBeenCalledWith('http://video.test', 'live', {
+        name: 'beIN Sports 1 H265',
+      });
+    });
+
+    it('updates title, invokes onSelectVariant, and passes selected variant to onRecord when clicking a pill', () => {
+      const onSelectVariant = vi.fn();
+      const onRecord = vi.fn();
+
+      render(
+        <ProgramDetailModal
+          program={baseProgram}
+          channel={h265Channel}
+          variants={variants}
+          preferredChannelId={102}
+          onSelectVariant={onSelectVariant}
+          opened={true}
+          onClose={vi.fn()}
+          onRecord={onRecord}
+        />
+      );
+
+      fireEvent.click(screen.getByTestId('quality-pill-101'));
+
+      expect(onSelectVariant).toHaveBeenCalledWith(uhdChannel);
+      expect(screen.getByTestId('quality-pill-101')).toHaveAttribute(
+        'aria-pressed',
+        'true'
+      );
+      expect(screen.getByTestId('quality-pill-102')).toHaveAttribute(
+        'aria-pressed',
+        'false'
+      );
+      expect(screen.getByTestId('modal-title')).toHaveTextContent(
+        '101 - beIN Sports 1 UHD'
+      );
+
+      fireEvent.click(screen.getByText('Record'));
+      expect(onRecord).toHaveBeenCalledWith(baseProgram, uhdChannel);
+    });
+
+    it('displays Scheduled on <variantName> when recording is on a different variant', () => {
+      render(
+        <ProgramDetailModal
+          program={baseProgram}
+          channel={uhdChannel}
+          variants={variants}
+          preferredChannelId={102}
+          recording={{ id: 42, channel: 101 }}
+          opened={true}
+          onClose={vi.fn()}
+        />
+      );
+
+      expect(
+        screen.getByText('Scheduled on beIN Sports 1 UHD')
+      ).toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId('quality-pill-101'));
+      expect(
+        screen.queryByText('Scheduled on beIN Sports 1 UHD')
+      ).not.toBeInTheDocument();
     });
   });
 });
