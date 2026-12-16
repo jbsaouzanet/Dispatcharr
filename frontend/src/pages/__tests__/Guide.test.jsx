@@ -15,6 +15,10 @@ import * as recordingCardUtils from '../../utils/cards/RecordingCardUtils.js';
 import * as dateTimeUtils from '../../utils/dateTimeUtils.js';
 import userEvent from '@testing-library/user-event';
 import { USER_LEVELS } from '../../constants';
+import {
+  GUIDE_GROUP_VARIANTS_KEY,
+  GUIDE_PREFERRED_VARIANTS_KEY,
+} from '../../utils/guideVariantPrefs';
 
 // Mock dependencies
 vi.mock('../../store/channels', () => ({
@@ -44,6 +48,7 @@ vi.mock('../../api', () => ({
   default: {
     getAllChannelIds: vi.fn(),
     getChannelsSummary: vi.fn(),
+    evaluateSeriesRules: vi.fn().mockResolvedValue({}),
   },
 }));
 
@@ -177,7 +182,19 @@ vi.mock('@mantine/core', async () => {
         {children}
       </button>
     ),
-    Tooltip: ({ children, label }) => <div title={label}>{children}</div>,
+    Tooltip: ({ children, label, disabled }) =>
+      disabled ? children : <div title={label}>{children}</div>,
+    Switch: ({ checked, onChange, label, 'data-testid': testId }) => (
+      <label>
+        <input
+          type="checkbox"
+          checked={Boolean(checked)}
+          onChange={onChange}
+          data-testid={testId}
+        />
+        {label}
+      </label>
+    ),
     LoadingOverlay: ({ visible }) => (visible ? <div>Loading...</div> : null),
   };
 });
@@ -215,7 +232,10 @@ vi.mock('../../components/GuideRow', () => ({
     };
 
     return (
-      <div data-testid="guide-row">
+      <div
+        data-testid="guide-row"
+        data-variants-count={channel?.variants?.length ?? 0}
+      >
         GuideRow for {channel?.name}
         <button
           data-testid="guide-row-select"
@@ -228,6 +248,26 @@ vi.mock('../../components/GuideRow', () => ({
           }}
         >
           Select program
+        </button>
+        {channel?.variants?.length > 1 && (
+          <button
+            data-testid={`guide-row-play-variant-${channel.variants[channel.variants.length - 1].channel.id}`}
+            onClick={(event) =>
+              data?.handleLogoClick?.(
+                channel.variants[channel.variants.length - 1].channel,
+                event,
+                channel
+              )
+            }
+          >
+            Play last variant
+          </button>
+        )}
+        <button
+          data-testid="guide-row-schedule"
+          onClick={(event) => data?.handleChannelScheduleClick?.(channel, event)}
+        >
+          Schedule
         </button>
       </div>
     );
@@ -245,12 +285,27 @@ vi.mock('../../components/HourTimeline', () => ({
 }));
 vi.mock('../../components/forms/ProgramRecordingModal', () => ({
   __esModule: true,
-  default: ({ opened, onClose, program, onRecordOne }) =>
+  default: ({
+    opened,
+    onClose,
+    program,
+    channelId,
+    epgSourceId,
+    onRecordOne,
+    onRecordSeriesAll,
+    onRecordSeriesNew,
+  }) =>
     opened ? (
-      <div data-testid="program-recording-modal">
+      <div
+        data-testid="program-recording-modal"
+        data-channel-id={channelId ?? ''}
+        data-epg-source-id={epgSourceId ?? ''}
+      >
         <div>{program?.title}</div>
         <button onClick={onClose}>Close</button>
         <button onClick={onRecordOne}>Record One</button>
+        <button onClick={onRecordSeriesAll}>Every episode</button>
+        <button onClick={onRecordSeriesNew}>New episodes only</button>
       </div>
     ) : null,
 }));
@@ -266,12 +321,80 @@ vi.mock('../../components/forms/SeriesRecordingModal', () => ({
 }));
 vi.mock('../../components/ProgramDetailModal', () => ({
   __esModule: true,
-  default: ({ program, opened, onClose, onRecord }) =>
-    opened ? (
-      <div data-testid="program-detail-modal">
+  default: ({
+    program,
+    channel,
+    variants = [],
+    preferredChannelId,
+    onSelectVariant,
+    opened,
+    onClose,
+    onRecord,
+  }) => {
+    if (!opened) return null;
+    const active =
+      variants.find((v) => String(v.channel.id) === String(preferredChannelId))
+        ?.channel || channel;
+    return (
+      <div
+        data-testid="program-detail-modal"
+        data-preferred-channel-id={preferredChannelId ?? ''}
+      >
         <div>{program?.title}</div>
+        {variants.length > 1 && (
+          <div data-testid="program-quality-selector">
+            {variants.map((v) => (
+              <button
+                key={v.channel.id}
+                data-testid={`quality-pill-${v.channel.id}`}
+                onClick={() => onSelectVariant?.(v.channel)}
+              >
+                {v.qualityLabel}
+              </button>
+            ))}
+          </div>
+        )}
         <button onClick={onClose}>Close</button>
-        <button onClick={() => onRecord?.(program)}>Record</button>
+        <button onClick={() => onRecord?.(program, active)}>Record</button>
+      </div>
+    );
+  },
+}));
+vi.mock('../../components/modals/ProgramSearchModal', () => ({
+  __esModule: true,
+  default: ({ opened, onClose, channels = [], onRecordProgram }) =>
+    opened ? (
+      <div
+        data-testid="program-search-modal"
+        data-channel-ids={channels.map((c) => c.id).join(',')}
+      >
+        <button onClick={onClose}>Close Search</button>
+        {channels[0] && (
+          <button
+            data-testid="search-record-first"
+            onClick={() =>
+              onRecordProgram?.(
+                { id: 'prog-search-1', tvg_id: 'bein-tvg', title: 'Live Match' },
+                channels[0]
+              )
+            }
+          >
+            Record First Search Result
+          </button>
+        )}
+      </div>
+    ) : null,
+}));
+vi.mock('../../components/modals/ChannelScheduleModal', () => ({
+  __esModule: true,
+  default: ({ opened, onClose, channel }) =>
+    opened ? (
+      <div
+        data-testid="channel-schedule-modal"
+        data-channel-id={channel?.id ?? ''}
+      >
+        <div>{channel?.name}</div>
+        <button onClick={onClose}>Close Schedule</button>
       </div>
     ) : null,
 }));
@@ -965,6 +1088,287 @@ describe('Guide', () => {
       expect(
         screen.queryByRole('button', { name: 'Evening News' })
       ).not.toBeInTheDocument();
+    });
+  });
+
+  describe('Multi-day Navigation & Program Search', () => {
+    it('renders day pills, time presets, and Search Programs button', async () => {
+      vi.useRealTimers();
+      render(<Guide />);
+
+      await waitFor(() => {
+        expect(screen.getByText('Today')).toBeInTheDocument();
+      });
+
+      expect(screen.getByText('Tomorrow')).toBeInTheDocument();
+      expect(screen.getByText('Prime 20:30')).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: /Search Programs/i })
+      ).toBeInTheDocument();
+    });
+
+    it('fetches tomorrow programs when clicking the Tomorrow pill', async () => {
+      vi.useRealTimers();
+      render(<Guide />);
+
+      await waitFor(() => {
+        expect(screen.getByText('Tomorrow')).toBeInTheDocument();
+        expect(guideUtils.fetchPrograms).toHaveBeenCalled();
+      });
+
+      const callsBefore = guideUtils.fetchPrograms.mock.calls.length;
+      fireEvent.click(screen.getByText('Tomorrow'));
+
+      await waitFor(() => {
+        expect(guideUtils.fetchPrograms.mock.calls.length).toBeGreaterThan(
+          callsBefore
+        );
+      });
+
+      const lastCallParams =
+        guideUtils.fetchPrograms.mock.calls[
+          guideUtils.fetchPrograms.mock.calls.length - 1
+        ][0];
+      const startParam = lastCallParams.get('start');
+      const endParam = lastCallParams.get('end');
+      expect(Date.parse(endParam) - Date.parse(startParam)).toBe(
+        28 * 60 * 60 * 1000
+      );
+    });
+
+    it('opens the Program Search modal when Search Programs is clicked', async () => {
+      vi.useRealTimers();
+      render(<Guide />);
+
+      await waitFor(() => {
+        expect(
+          screen.getByRole('button', { name: /Search Programs/i })
+        ).toBeInTheDocument();
+      });
+
+      fireEvent.click(screen.getByRole('button', { name: /Search Programs/i }));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('program-search-modal')).toBeInTheDocument();
+      });
+    });
+  });
+
+  describe('Channel Quality Variant Grouping', () => {
+    const uhdChannel = {
+      id: 101,
+      uuid: 'uuid-uhd',
+      name: 'beIN Sports 1 UHD',
+      channel_number: 101,
+      logo_id: 'logo-1',
+      epg_data_id: 500,
+    };
+    const fhdChannel = {
+      id: 102,
+      uuid: 'uuid-fhd',
+      name: 'beIN Sports 1 FHD',
+      channel_number: 102,
+      logo_id: 'logo-1',
+      epg_data_id: 500,
+    };
+    const h265Channel = {
+      id: 103,
+      uuid: 'uuid-h265',
+      name: 'beIN Sports 1 H265',
+      channel_number: 103,
+      logo_id: 'logo-1',
+      epg_data_id: null,
+    };
+
+    const setupVariantGuideMocks = () => {
+      API.getAllChannelIds.mockResolvedValue([101, 102, 103]);
+      API.getChannelsSummary.mockResolvedValue([
+        uhdChannel,
+        fhdChannel,
+        h265Channel,
+      ]);
+      API.evaluateSeriesRules.mockResolvedValue({});
+      useEPGsStore.mockImplementation((selector) => {
+        const state = {
+          tvgsById: {
+            500: { id: 500, tvg_id: 'bein-1', epg_source: 77 },
+          },
+          epgs: {
+            77: { id: 77, name: 'XMLTV Main', source_type: 'xmltv' },
+          },
+        };
+        return selector ? selector(state) : state;
+      });
+      guideUtils.filterGuideChannels.mockImplementation((channels) =>
+        Array.isArray(channels) ? channels : Object.values(channels)
+      );
+      guideUtils.fetchPrograms.mockResolvedValue([
+        {
+          id: 9001,
+          tvg_id: 'bein-1',
+          title: 'Champions League Live',
+          start_time: now.toISOString(),
+          end_time: now.add(1, 'hour').toISOString(),
+          programStart: now,
+          programEnd: now.add(1, 'hour'),
+          startMs: now.valueOf(),
+          endMs: now.add(1, 'hour').valueOf(),
+          isLive: true,
+          isPast: false,
+        },
+      ]);
+    };
+
+    it('groups quality variants into 1 row by default with group-variants-toggle checked', async () => {
+      vi.useRealTimers();
+      setupVariantGuideMocks();
+
+      render(<Guide />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId('guide-row')).toHaveLength(1);
+      });
+
+      const toggle = screen.getByTestId('group-variants-toggle');
+      expect(toggle).toBeChecked();
+      expect(screen.getByText('1 channel')).toBeInTheDocument();
+      expect(screen.getByTestId('guide-row')).toHaveAttribute(
+        'data-variants-count',
+        '3'
+      );
+    });
+
+    it('expands back to 3 rows and persists preference when group-variants-toggle is turned off', async () => {
+      vi.useRealTimers();
+      writeStoredJSON.mockClear();
+      setupVariantGuideMocks();
+
+      render(<Guide />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId('guide-row')).toHaveLength(1);
+      });
+
+      const toggle = screen.getByTestId('group-variants-toggle');
+      fireEvent.click(toggle);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId('guide-row')).toHaveLength(3);
+      });
+      expect(toggle).not.toBeChecked();
+      expect(screen.getByText('3 channels')).toBeInTheDocument();
+      expect(writeStoredJSON).toHaveBeenCalledWith(
+        GUIDE_GROUP_VARIANTS_KEY,
+        false
+      );
+    });
+
+    it('passes all 3 variants to ProgramDetailModal, persists preferred H265 variant, and creates series rule with channel_id and inherited epg_source_id', async () => {
+      vi.useRealTimers();
+      writeStoredJSON.mockClear();
+      guideUtils.createSeriesRule.mockClear();
+      setupVariantGuideMocks();
+
+      const user = userEvent.setup({ delay: null });
+      render(<Guide />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId('guide-row')).toHaveLength(1);
+      });
+
+      await user.click(screen.getByTestId('guide-row-select'));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('program-detail-modal')).toBeInTheDocument();
+      });
+
+      expect(screen.getByTestId('program-quality-selector')).toBeInTheDocument();
+      expect(screen.getByTestId('quality-pill-101')).toBeInTheDocument();
+      expect(screen.getByTestId('quality-pill-102')).toBeInTheDocument();
+      expect(screen.getByTestId('quality-pill-103')).toBeInTheDocument();
+
+      await user.click(screen.getByTestId('quality-pill-103'));
+
+      expect(writeStoredJSON).toHaveBeenCalledWith(
+        GUIDE_PREFERRED_VARIANTS_KEY,
+        expect.objectContaining({ 'bein sports 1': 103 })
+      );
+
+      await user.click(screen.getByText('Record'));
+
+      await waitFor(() => {
+        expect(
+          screen.getByTestId('program-recording-modal')
+        ).toBeInTheDocument();
+      });
+
+      expect(screen.getByTestId('program-recording-modal')).toHaveAttribute(
+        'data-channel-id',
+        '103'
+      );
+      expect(screen.getByTestId('program-recording-modal')).toHaveAttribute(
+        'data-epg-source-id',
+        '77'
+      );
+
+      await user.click(screen.getByText('Every episode'));
+
+      await waitFor(() => {
+        expect(guideUtils.createSeriesRule).toHaveBeenCalledWith(
+          expect.objectContaining({
+            tvg_id: 'bein-1',
+            mode: 'all',
+            title: 'Champions League Live',
+            channel_id: 103,
+            epg_source_id: 77,
+          })
+        );
+      });
+    });
+
+    it('passes grouped canonicalChannel to ProgramSearchModal and ChannelScheduleModal, and targets preferred variant on record', async () => {
+      vi.useRealTimers();
+      writeStoredJSON.mockClear();
+      setupVariantGuideMocks();
+
+      const user = userEvent.setup({ delay: null });
+      render(<Guide />);
+
+      await waitFor(() => {
+        expect(screen.getAllByTestId('guide-row')).toHaveLength(1);
+      });
+
+      // Pick H265 variant via logo popover play callback -> saves preferred variant
+      await user.click(screen.getByTestId('guide-row-play-variant-103'));
+      expect(writeStoredJSON).toHaveBeenCalledWith(
+        GUIDE_PREFERRED_VARIANTS_KEY,
+        expect.objectContaining({ 'bein sports 1': 103 })
+      );
+
+      // ChannelScheduleModal receives canonicalChannel (101)
+      await user.click(screen.getByTestId('guide-row-schedule'));
+      await waitFor(() => {
+        expect(
+          screen.getByTestId('channel-schedule-modal')
+        ).toHaveAttribute('data-channel-id', '101');
+      });
+      await user.click(screen.getByText('Close Schedule'));
+
+      // ProgramSearchModal receives grouped canonicalChannel (101 only) and records on preferred variant (103)
+      await user.click(screen.getByRole('button', { name: /Search Programs/i }));
+      await waitFor(() => {
+        expect(screen.getByTestId('program-search-modal')).toHaveAttribute(
+          'data-channel-ids',
+          '101'
+        );
+      });
+
+      await user.click(screen.getByTestId('search-record-first'));
+      await waitFor(() => {
+        expect(
+          screen.getByTestId('program-recording-modal')
+        ).toHaveAttribute('data-channel-id', '103');
+      });
     });
   });
 });

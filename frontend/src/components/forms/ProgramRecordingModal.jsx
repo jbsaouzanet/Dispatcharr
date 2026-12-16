@@ -13,6 +13,7 @@ export default function ProgramRecordingModal({
   existingRuleMode,
   existingRule,
   epgSourceId,
+  channelId,
   onRecordOne,
   onRecordSeriesAll,
   onRecordSeriesNew,
@@ -140,6 +141,11 @@ export default function ProgramRecordingModal({
                   existingRule.epg_source_id === '')
                   ? { epg_source_id: epgSourceId }
                   : {}),
+                ...(channelId &&
+                (existingRule.channel_id == null ||
+                  existingRule.channel_id === '')
+                  ? { channel_id: Number(channelId) || channelId }
+                  : {}),
               }
             : program
               ? {
@@ -148,6 +154,9 @@ export default function ProgramRecordingModal({
                   title_mode: 'exact',
                   mode: 'all',
                   ...(epgSourceId ? { epg_source_id: epgSourceId } : {}),
+                  ...(channelId
+                    ? { channel_id: Number(channelId) || channelId }
+                    : {}),
                 }
               : null
         }

@@ -21,12 +21,25 @@ import {
   LoadingOverlay,
   Paper,
   Select,
+  Switch,
   Text,
   TextInput,
   Title,
   Tooltip,
 } from '@mantine/core';
-import { Bookmark, Check, Clock, Pencil, Search, X } from 'lucide-react';
+import {
+  Bookmark,
+  CalendarSearch,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Pencil,
+  RefreshCw,
+  Search,
+  Wand2,
+  X,
+} from 'lucide-react';
 import {
   addGuideFilterPreset,
   deleteGuideFilterPreset,
@@ -69,7 +82,9 @@ import {
   getGroupOptions,
   getProfileOptions,
   getRuleByProgram,
+  groupGuideChannels,
   HOUR_WIDTH,
+  mapGroupedProgramsByChannel,
   mapProgramsByChannel,
   mapRecordingsByProgramId,
   matchChannelByTvgId,
@@ -84,9 +99,16 @@ import {
 } from '../utils/guideUtils';
 import {
   KEEP_MS,
+  MS_PER_HOUR,
+  TIME_OF_DAY_PRESETS,
   appendWindowParams,
   cullProgramsToKeepWindow,
+  getDayOptions,
   getInitialWindow,
+  getLocalDayStartMs,
+  getLocalDayTimeMs,
+  getWindowForTarget,
+  isTargetInLoadedWindow,
   mergeProgramsById,
   nextChunkBackward,
   nextChunkForward,
@@ -121,7 +143,22 @@ const ProgramDetailModal = React.lazy(
 const RecordingConflictModal = React.lazy(
   () => import('../components/forms/RecordingConflictModal')
 );
+const ProgramSearchModal = React.lazy(
+  () => import('../components/modals/ProgramSearchModal')
+);
+const ChannelScheduleModal = React.lazy(
+  () => import('../components/modals/ChannelScheduleModal')
+);
+const EpgMatchBySourceModal = React.lazy(
+  () => import('../components/modals/EpgMatchBySourceModal')
+);
 import { showNotification } from '../utils/notificationUtils.js';
+import {
+  loadGroupVariantsEnabled,
+  loadPreferredVariants,
+  saveGroupVariantsEnabled,
+  savePreferredVariant,
+} from '../utils/guideVariantPrefs';
 import ErrorBoundary from '../components/ErrorBoundary.jsx';
 import useAuthStore from '../store/auth';
 import { canManageDvr } from '../utils/dvrAccess';
@@ -168,6 +205,15 @@ export default function TVChannelGuide({ startDate, endDate }) {
   const [conflictState, setConflictState] = useState(null);
   const [resolvingConflict, setResolvingConflict] = useState(false);
   const [initialScrollComplete, setInitialScrollComplete] = useState(false);
+  const [programSearchOpen, setProgramSearchOpen] = useState(false);
+  const [scheduleChannel, setScheduleChannel] = useState(null);
+  const [dayStripOffset, setDayStripOffset] = useState(0);
+  const [activeTargetMs, setActiveTargetMs] = useState(null);
+  const [visibleRowRange, setVisibleRowRange] = useState({ start: 0, stop: 25 });
+  const [refreshingEpg, setRefreshingEpg] = useState(false);
+  const [matchEpgBySourceOpen, setMatchEpgBySourceOpen] = useState(false);
+  const pendingJumpMsRef = useRef(null);
+  const pendingJumpChannelIdRef = useRef(null);
 
   // New filter states
   const [searchQuery, setSearchQuery] = useState('');
@@ -180,6 +226,12 @@ export default function TVChannelGuide({ startDate, endDate }) {
   const [presetNameDraft, setPresetNameDraft] = useState('');
   const [editingPresetId, setEditingPresetId] = useState(null);
   const [editingPresetName, setEditingPresetName] = useState('');
+  const [groupVariantsEnabled, setGroupVariantsEnabled] = useState(() =>
+    loadGroupVariantsEnabled()
+  );
+  const [preferredVariants, setPreferredVariants] = useState(() =>
+    loadPreferredVariants()
+  );
 
   const env_mode = useSettingsStore((s) => s.environment.env_mode);
 
@@ -335,6 +387,97 @@ export default function TVChannelGuide({ startDate, endDate }) {
     profiles,
   ]);
 
+  const groupedChannels = useMemo(
+    () =>
+      groupGuideChannels(filteredChannels, tvgsById, epgs, {
+        enabled: groupVariantsEnabled,
+        preferredVariants,
+      }),
+    [filteredChannels, tvgsById, epgs, groupVariantsEnabled, preferredVariants]
+  );
+
+  const allGroupedChannels = useMemo(
+    () =>
+      groupGuideChannels(guideChannels, tvgsById, epgs, {
+        enabled: groupVariantsEnabled,
+        preferredVariants,
+      }),
+    [guideChannels, tvgsById, epgs, groupVariantsEnabled, preferredVariants]
+  );
+
+  const channelGroupByChannelId = useMemo(() => {
+    const map = new Map();
+    for (const entry of groupedChannels) {
+      if (Array.isArray(entry.variantChannelIds)) {
+        for (const id of entry.variantChannelIds) {
+          if (id != null) map.set(String(id), entry);
+        }
+      } else if (entry.id != null) {
+        map.set(String(entry.id), entry);
+      }
+    }
+    return map;
+  }, [groupedChannels]);
+
+  const allChannelGroupByChannelId = useMemo(() => {
+    const map = new Map();
+    for (const entry of allGroupedChannels) {
+      if (Array.isArray(entry.variantChannelIds)) {
+        for (const id of entry.variantChannelIds) {
+          if (id != null) map.set(String(id), entry);
+        }
+      } else if (entry.id != null) {
+        map.set(String(entry.id), entry);
+      }
+    }
+    return map;
+  }, [allGroupedChannels]);
+
+  const getGroupEntryForChannel = useCallback(
+    (channel) => {
+      if (!channel) return null;
+      if (channel.isGroup !== undefined && Array.isArray(channel.variants)) {
+        return channel;
+      }
+      if (channel.id == null) return null;
+      const key = String(channel.id);
+      return (
+        channelGroupByChannelId.get(key) ||
+        allChannelGroupByChannelId.get(key) ||
+        null
+      );
+    },
+    [channelGroupByChannelId, allChannelGroupByChannelId]
+  );
+
+  const resolveEpgSourceIdForChannel = useCallback(
+    (channel) => {
+      if (!channel) return null;
+      const directSource = channel.epg_data_id
+        ? tvgsById[channel.epg_data_id]?.epg_source
+        : null;
+      if (directSource != null && directSource !== '') {
+        return directSource;
+      }
+      const groupEntry = getGroupEntryForChannel(channel);
+      const fallbackEpgDataId =
+        groupEntry?.epgChannel?.epg_data_id ??
+        groupEntry?.canonicalChannel?.epg_data_id;
+      return fallbackEpgDataId
+        ? tvgsById[fallbackEpgDataId]?.epg_source ?? null
+        : null;
+    },
+    [getGroupEntryForChannel, tvgsById]
+  );
+
+  const searchModalChannels = useMemo(
+    () =>
+      groupVariantsEnabled
+        ? allGroupedChannels.map((entry) => entry.canonicalChannel)
+        : guideChannels,
+    [groupVariantsEnabled, allGroupedChannels, guideChannels]
+  );
+
   // Groups present on the loaded (profile-scoped) channels only.
   const groupOptions = useMemo(() => {
     const opts = getGroupOptions(channelGroups, guideChannels);
@@ -404,9 +547,14 @@ export default function TVChannelGuide({ startDate, endDate }) {
     return map;
   }, [guideChannels]);
 
-  const programsByChannelId = useMemo(
+  const rawProgramsByChannelId = useMemo(
     () => mapProgramsByChannel(programs, channelIdByTvgId),
     [programs, channelIdByTvgId, now]
+  );
+
+  const programsByChannelId = useMemo(
+    () => mapGroupedProgramsByChannel(rawProgramsByChannelId, groupedChannels),
+    [rawProgramsByChannelId, groupedChannels]
   );
 
   const recordingsByProgramId = useMemo(
@@ -420,8 +568,8 @@ export default function TVChannelGuide({ startDate, endDate }) {
   );
 
   const rowHeights = useMemo(
-    () => computeRowHeights(filteredChannels),
-    [filteredChannels]
+    () => computeRowHeights(groupedChannels),
+    [groupedChannels]
   );
 
   const getItemSize = useCallback(
@@ -781,20 +929,30 @@ export default function TVChannelGuide({ startDate, endDate }) {
   // Only save if the initial scroll has already happened — otherwise the saved
   // position would be 0 (the DOM default) and we'd skip the scroll-to-now.
   useEffect(() => {
-    if (filteredChannels.length === 0) {
+    if (groupedChannels.length === 0) {
       if (initialScrollComplete) {
         savedScrollLeftRef.current = guideScrollLeftRef.current;
       }
       setInitialScrollComplete(false);
     }
-  }, [filteredChannels.length, initialScrollComplete]);
+  }, [groupedChannels.length, initialScrollComplete]);
 
-  // Scroll on initial load, or restore saved position after a filter transition.
+  // Scroll on initial load, pending day/program jump, or restore saved position.
   // Guard with guideRef.current — the VariableSizeList outer div is null while
   // unmounted, so we must wait until it remounts before calling syncScrollLeft.
   useEffect(() => {
-    if (programs.length > 0 && !initialScrollComplete && guideRef.current) {
-      if (savedScrollLeftRef.current !== null) {
+    const hasDataOrSettledEmpty =
+      programs.length > 0 || (!isProgramsLoading && Boolean(loadedRange));
+    if (hasDataOrSettledEmpty && !initialScrollComplete && guideRef.current) {
+      if (pendingJumpMsRef.current !== null) {
+        const jumpScroll = Math.max(
+          0,
+          (pendingJumpMsRef.current - timelineStartMs) * PX_PER_MS -
+            MINUTE_BLOCK_WIDTH
+        );
+        syncScrollLeft(jumpScroll);
+        pendingJumpMsRef.current = null;
+      } else if (savedScrollLeftRef.current !== null) {
         // Restore where the user was before the filter change
         syncScrollLeft(savedScrollLeftRef.current);
         savedScrollLeftRef.current = null;
@@ -802,15 +960,32 @@ export default function TVChannelGuide({ startDate, endDate }) {
         // Genuine first load — scroll to current time
         syncScrollLeft(calculateScrollPosition(now, start));
       }
+
+      if (pendingJumpChannelIdRef.current !== null && listRef.current) {
+        const targetId = String(pendingJumpChannelIdRef.current);
+        const chIndex = groupedChannels.findIndex(
+          (ch) =>
+            String(ch.id) === targetId ||
+            ch.variantChannelIds?.some((id) => String(id) === targetId)
+        );
+        if (chIndex >= 0) {
+          listRef.current.scrollToItem(chIndex, 'center');
+        }
+        pendingJumpChannelIdRef.current = null;
+      }
+
       setInitialScrollComplete(true);
     }
   }, [
     programs,
+    isProgramsLoading,
+    loadedRange,
     start,
+    timelineStartMs,
     now,
     initialScrollComplete,
     syncScrollLeft,
-    filteredChannels.length,
+    groupedChannels,
   ]);
 
   // Warm-ahead: when the viewport nears a loaded edge, fetch the adjacent
@@ -971,15 +1146,17 @@ export default function TVChannelGuide({ startDate, endDate }) {
 
   const openRecordChoice = useCallback(
     async (program, channel) => {
+      const targetChannel =
+        channel?.isGroup && channel.preferredChannel
+          ? channel.preferredChannel
+          : channel;
       setRecordChoiceProgram(program);
-      setRecordChoiceChannel(channel);
+      setRecordChoiceChannel(targetChannel);
       setRecordChoiceOpen(true);
       try {
         const rules = await fetchRules();
-        const tvgRecord = channel?.epg_data_id
-          ? tvgsById[channel.epg_data_id]
-          : null;
-        const rule = getRuleByProgram(rules, program, tvgRecord?.epg_source);
+        const epgSourceId = resolveEpgSourceIdForChannel(targetChannel);
+        const rule = getRuleByProgram(rules, program, epgSourceId);
         setExistingRuleMode(rule ? rule.mode : null);
         setExistingRule(rule || null);
       } catch (error) {
@@ -988,7 +1165,7 @@ export default function TVChannelGuide({ startDate, endDate }) {
 
       setRecordingForProgram(recordingsByProgramId.get(program.id) || null);
     },
-    [recordingsByProgramId, tvgsById]
+    [recordingsByProgramId, resolveEpgSourceIdForChannel]
   );
 
   const recordOne = useCallback(async (program, channel) => {
@@ -1045,15 +1222,16 @@ export default function TVChannelGuide({ startDate, endDate }) {
 
   const saveSeriesRule = useCallback(
     async (program, mode) => {
-      const tvgRecord = recordChoiceChannel?.epg_data_id
-        ? tvgsById[recordChoiceChannel.epg_data_id]
-        : null;
+      const epgSourceId = resolveEpgSourceIdForChannel(recordChoiceChannel);
       await createSeriesRule({
         tvg_id: program.tvg_id,
         mode,
         title: program.title,
-        ...(tvgRecord?.epg_source
-          ? { epg_source_id: tvgRecord.epg_source }
+        ...(recordChoiceChannel?.id != null
+          ? { channel_id: recordChoiceChannel.id }
+          : {}),
+        ...(epgSourceId != null && epgSourceId !== ''
+          ? { epg_source_id: epgSourceId }
           : {}),
       });
       await evaluateSeriesRulesByTvgId(program.tvg_id);
@@ -1062,7 +1240,7 @@ export default function TVChannelGuide({ startDate, endDate }) {
         title: mode === 'new' ? 'Record new episodes' : 'Record all episodes',
       });
     },
-    [recordChoiceChannel, tvgsById]
+    [recordChoiceChannel, resolveEpgSourceIdForChannel]
   );
 
   const openRules = useCallback(async () => {
@@ -1077,9 +1255,32 @@ export default function TVChannelGuide({ startDate, endDate }) {
 
   const showVideo = useVideoStore((s) => s.showVideo);
 
+  const handleToggleGroupVariants = useCallback((event) => {
+    const checked = event.currentTarget.checked;
+    setGroupVariantsEnabled(checked);
+    saveGroupVariantsEnabled(checked);
+  }, []);
+
+  const handleSelectVariant = useCallback((groupKey, variantChannel) => {
+    if (groupKey && variantChannel?.id != null) {
+      setPreferredVariants((prev) =>
+        savePreferredVariant(prev, groupKey, variantChannel.id)
+      );
+    }
+    if (variantChannel) {
+      setSelectedChannel(variantChannel);
+    }
+  }, []);
+
   const handleLogoClick = useCallback(
-    (channel, event) => {
+    (channel, event, groupEntry = null) => {
       event.stopPropagation();
+
+      if (groupEntry?.isGroup && groupEntry.groupKey && channel?.id != null) {
+        setPreferredVariants((prev) =>
+          savePreferredVariant(prev, groupEntry.groupKey, channel.id)
+        );
+      }
 
       showVideo(getShowVideoUrl(channel, env_mode), 'live', {
         name: channel.name,
@@ -1088,14 +1289,26 @@ export default function TVChannelGuide({ startDate, endDate }) {
     [env_mode, showVideo]
   );
 
+  const handleChannelScheduleClick = useCallback(
+    (channel) => {
+      const groupEntry = getGroupEntryForChannel(channel);
+      setScheduleChannel(
+        groupEntry?.canonicalChannel || channel?.canonicalChannel || channel
+      );
+    },
+    [getGroupEntryForChannel]
+  );
+
   const handleProgramClick = useCallback(
     (program, channel, event) => {
       event.stopPropagation();
+      const baseChannel = channel || findChannelByTvgId(program.tvg_id);
+      const groupEntry = getGroupEntryForChannel(baseChannel);
       setSelectedProgram(program);
-      setSelectedChannel(channel || findChannelByTvgId(program.tvg_id));
+      setSelectedChannel(groupEntry?.preferredChannel || baseChannel);
       setRecordingForProgram(recordingsByProgramId.get(program.id) || null);
     },
-    [findChannelByTvgId, recordingsByProgramId]
+    [findChannelByTvgId, getGroupEntryForChannel, recordingsByProgramId]
   );
 
   const handleCloseModal = useCallback(() => {
@@ -1104,9 +1317,104 @@ export default function TVChannelGuide({ startDate, endDate }) {
     setRecordingForProgram(null);
   }, []);
 
+  const jumpToTime = useCallback(
+    async (targetMs, channelToScroll = null) => {
+      if (!Number.isFinite(targetMs)) return;
+
+      if (channelToScroll && listRef.current) {
+        const targetId = String(channelToScroll.id);
+        const chIndex = groupedChannels.findIndex(
+          (ch) =>
+            String(ch.id) === targetId ||
+            ch.variantChannelIds?.some((id) => String(id) === targetId)
+        );
+        if (chIndex >= 0) {
+          listRef.current.scrollToItem(chIndex, 'center');
+        } else {
+          pendingJumpChannelIdRef.current = channelToScroll.id;
+        }
+      }
+
+      setActiveTargetMs(targetMs);
+
+      const range = loadedRangeRef.current;
+      if (isTargetInLoadedWindow(targetMs, range) && guideRef.current) {
+        const targetScroll = Math.max(
+          0,
+          (targetMs - timelineStartMsRef.current) * PX_PER_MS -
+            MINUTE_BLOCK_WIDTH
+        );
+        syncScrollLeft(targetScroll, 'smooth');
+        return;
+      }
+
+      const epoch = ++windowEpochRef.current;
+      extendInflightRef.current = { forward: false, backward: false };
+      pendingJumpMsRef.current = targetMs;
+      if (channelToScroll) {
+        pendingJumpChannelIdRef.current = channelToScroll.id;
+      }
+
+      const nextWindow = getWindowForTarget(targetMs);
+      setIsProgramsLoading(true);
+      try {
+        const params = new URLSearchParams();
+        const profileParam = programProfileRef.current;
+        if (profileParam) {
+          params.set('channel_profile_id', profileParam);
+        }
+        appendWindowParams(params, nextWindow.startMs, nextWindow.endMs);
+        const programData = await fetchPrograms(params);
+        if (windowEpochRef.current !== epoch) return;
+
+        loadedRangeRef.current = nextWindow;
+        savedScrollLeftRef.current = null;
+        setLoadedRange(nextWindow);
+        setPrograms(programData || []);
+        setInitialScrollComplete(false);
+      } catch (e) {
+        console.error('Failed to jump guide window:', e);
+        pendingJumpMsRef.current = null;
+      } finally {
+        if (windowEpochRef.current === epoch) {
+          setIsProgramsLoading(false);
+        }
+      }
+    },
+    [groupedChannels, syncScrollLeft]
+  );
+
+  const handleJumpToProgram = useCallback(
+    (program, channel) => {
+      const targetMs = program?.startMs ?? convertToMs(program?.start_time);
+      if (Number.isFinite(targetMs)) {
+        jumpToTime(targetMs, channel || null);
+      }
+    },
+    [jumpToTime]
+  );
+
+  const stepByHours = useCallback(
+    (hours) => {
+      const nowMs = convertToMs(now);
+      const anchorMs = initialScrollComplete
+        ? timelineStartMsRef.current +
+          guideScrollLeftRef.current / PX_PER_MS +
+          MINUTE_INCREMENT * 60000
+        : (activeTargetMs ?? nowMs);
+      jumpToTime(anchorMs + hours * MS_PER_HOUR);
+    },
+    [activeTargetMs, initialScrollComplete, jumpToTime, now]
+  );
+
   const scrollToNow = useCallback(() => {
     const nowMs = convertToMs(now);
     const range = loadedRangeRef.current;
+    pendingJumpMsRef.current = null;
+    pendingJumpChannelIdRef.current = null;
+    setActiveTargetMs(null);
+    setDayStripOffset(0);
+
     const nowOutsideLoaded =
       nowPosition < 0 ||
       !range ||
@@ -1124,6 +1432,7 @@ export default function TVChannelGuide({ startDate, endDate }) {
       const epoch = ++windowEpochRef.current;
       extendInflightRef.current = { forward: false, backward: false };
       const initialWindow = getInitialWindow(nowMs);
+      setIsProgramsLoading(true);
       try {
         const params = new URLSearchParams();
         const profileParam = programProfileRef.current;
@@ -1145,6 +1454,10 @@ export default function TVChannelGuide({ startDate, endDate }) {
         setInitialScrollComplete(false);
       } catch (e) {
         console.error('Failed to reload guide window around now:', e);
+      } finally {
+        if (windowEpochRef.current === epoch) {
+          setIsProgramsLoading(false);
+        }
       }
     })();
   }, [now, nowPosition, start, syncScrollLeft]);
@@ -1481,17 +1794,19 @@ export default function TVChannelGuide({ startDate, endDate }) {
   }, [guideWidth, contentWidth]);
 
   const itemKey = useCallback(
-    (index) => filteredChannels[index]?.id ?? index,
-    [filteredChannels]
+    (index) =>
+      groupedChannels[index]?.groupKey ?? groupedChannels[index]?.id ?? index,
+    [groupedChannels]
   );
 
   const listData = useMemo(
     () => ({
-      filteredChannels,
+      filteredChannels: groupedChannels,
       programsByChannelId,
       rowHeights,
       renderProgram,
       handleLogoClick,
+      handleChannelScheduleClick,
       contentWidth,
       guideScrollLeftRef,
       viewportWidth:
@@ -1501,11 +1816,12 @@ export default function TVChannelGuide({ startDate, endDate }) {
       settledScrollLeft, // triggers row re-renders after scrolling stops
     }),
     [
-      filteredChannels,
+      groupedChannels,
       programsByChannelId,
       rowHeights,
       renderProgram,
       handleLogoClick,
+      handleChannelScheduleClick,
       contentWidth,
       guideWidth,
       timelineStartMs,
@@ -1527,6 +1843,126 @@ export default function TVChannelGuide({ startDate, endDate }) {
 
   // Create profile options for dropdown
   const profileOptions = useMemo(() => getProfileOptions(profiles), [profiles]);
+
+  const nowMs = convertToMs(now);
+  const dayOptions = useMemo(
+    () => getDayOptions(nowMs, 7, dayStripOffset),
+    [nowMs, dayStripOffset]
+  );
+
+  const activeDayStartMs = useMemo(() => {
+    const refMs =
+      activeTargetMs !== null && !initialScrollComplete
+        ? activeTargetMs
+        : initialScrollComplete
+          ? timelineStartMs + settledScrollLeft / PX_PER_MS + 30 * 60000
+          : nowMs;
+    return getLocalDayStartMs(refMs);
+  }, [
+    activeTargetMs,
+    initialScrollComplete,
+    timelineStartMs,
+    settledScrollLeft,
+    nowMs,
+  ]);
+
+  const activeTimePresetId = useMemo(() => {
+    const refMs =
+      activeTargetMs !== null && !initialScrollComplete
+        ? activeTargetMs
+        : initialScrollComplete
+          ? timelineStartMs + settledScrollLeft / PX_PER_MS + 30 * 60000
+          : nowMs;
+    let bestId = null;
+    let bestDiff = 90 * 60 * 1000;
+    for (const preset of TIME_OF_DAY_PRESETS) {
+      const presetMs = getLocalDayTimeMs(
+        activeDayStartMs,
+        preset.hour,
+        preset.minute
+      );
+      const d = Math.abs(refMs - presetMs);
+      if (d <= bestDiff) {
+        bestDiff = d;
+        bestId = preset.id;
+      }
+    }
+    return bestId;
+  }, [
+    activeDayStartMs,
+    activeTargetMs,
+    initialScrollComplete,
+    timelineStartMs,
+    settledScrollLeft,
+    nowMs,
+  ]);
+
+  const visibleViewportProgramCount = useMemo(() => {
+    if (isProgramsLoading || !groupedChannels.length) return -1;
+    const viewportWidth = guideWidth || 1200;
+    const viewStartMs = timelineStartMs + settledScrollLeft / PX_PER_MS;
+    const viewEndMs = viewStartMs + viewportWidth / PX_PER_MS;
+    const sliceStart = Math.max(0, visibleRowRange.start);
+    const sliceEnd = Math.min(groupedChannels.length, visibleRowRange.stop + 1);
+    let count = 0;
+    for (let i = sliceStart; i < sliceEnd; i++) {
+      const ch = groupedChannels[i];
+      const chProgs = programsByChannelId.get(ch?.id);
+      if (!chProgs?.length) continue;
+      for (const p of chProgs) {
+        if (p.endMs > viewStartMs && p.startMs < viewEndMs) {
+          count++;
+        }
+      }
+    }
+    return count;
+  }, [
+    isProgramsLoading,
+    groupedChannels,
+    visibleRowRange,
+    guideWidth,
+    timelineStartMs,
+    settledScrollLeft,
+    programsByChannelId,
+  ]);
+
+  const activeEpgSources = useMemo(
+    () =>
+      Object.values(epgs || {}).filter(
+        (s) => s && s.is_active !== false && s.source_type !== 'dummy'
+      ),
+    [epgs]
+  );
+
+  const epgCoverageSummary = useMemo(() => {
+    if (!activeEpgSources.length) return 'No active XMLTV/SD EPG source';
+    return activeEpgSources
+      .map((s) => {
+        const updated = s.updated_at
+          ? format(s.updated_at, `${dateFormat} ${timeFormat}`)
+          : 'never';
+        return `${s.name} (${s.status || 'idle'}, updated ${updated})${s.last_message ? `: ${s.last_message}` : ''}`;
+      })
+      .join(' • ');
+  }, [activeEpgSources, dateFormat, timeFormat]);
+
+  const handleRefreshEpgSources = useCallback(async () => {
+    if (!activeEpgSources.length || refreshingEpg) return;
+    setRefreshingEpg(true);
+    try {
+      await Promise.all(
+        activeEpgSources.map((src) => API.refreshEPG(src.id, true))
+      );
+      showNotification({
+        title: 'EPG refresh started',
+        message: `Refreshing ${activeEpgSources.map((s) => s.name).join(', ')}...`,
+      });
+    } catch (e) {
+      console.error('Failed to trigger EPG refresh:', e);
+    } finally {
+      setRefreshingEpg(false);
+    }
+  }, [activeEpgSources, refreshingEpg]);
 
   // Clear all filters
   const clearFilters = () => {
@@ -1638,11 +2074,13 @@ export default function TVChannelGuide({ startDate, endDate }) {
     <Box
       ref={tvGuideRef}
       className="tv-guide"
+      display="flex"
       style={{
         overflow: 'hidden',
+        flexDirection: 'column',
       }}
       w={'100%'}
-      h={'100%'}
+      h={'100vh'}
       c="#ffffff"
       ff={'Roboto, sans-serif'}
     >
@@ -1652,20 +2090,100 @@ export default function TVChannelGuide({ startDate, endDate }) {
         style={{
           zIndex: 1000,
           position: 'sticky',
+          flexShrink: 0,
         }}
         c="#ffffff"
-        p={'12px 20px'}
+        p={'10px 20px'}
         top={0}
       >
         {/* Title and current time */}
-        <Flex justify="space-between" align="center" mb={12}>
-          <Title order={3} fw={'bold'}>
-            TV Guide
-          </Title>
-          <Flex align="center" gap="md">
-            <Text>
+        <Flex justify="space-between" align="center" mb={10} wrap="wrap" gap="sm">
+          <Group gap="sm" align="center">
+            <Title order={3} fw={'bold'}>
+              TV Guide
+            </Title>
+            <Button
+              size="xs"
+              variant="light"
+              color="teal"
+              leftSection={<CalendarSearch size={14} />}
+              onClick={() => setProgramSearchOpen(true)}
+            >
+              Search Programs
+            </Button>
+            <Tooltip label={epgCoverageSummary}>
+              <Badge
+                size="sm"
+                variant="light"
+                color={
+                  isProgramsLoading
+                    ? 'gray'
+                    : visibleViewportProgramCount === 0
+                      ? 'orange'
+                      : 'teal'
+                }
+              >
+                {isProgramsLoading
+                  ? 'Loading EPG...'
+                  : visibleViewportProgramCount === 0
+                    ? '0 programs in view'
+                    : `${programs.length.toLocaleString()} EPG loaded`}
+              </Badge>
+            </Tooltip>
+            {canManage && activeEpgSources.length > 0 && (
+              <>
+                <Tooltip label={`Refresh EPG (${activeEpgSources.map((s) => s.name).join(', ')})`}>
+                  <ActionIcon
+                    size="sm"
+                    variant="subtle"
+                    color="teal"
+                    aria-label="Refresh EPG sources"
+                    onClick={handleRefreshEpgSources}
+                    disabled={refreshingEpg}
+                  >
+                    <RefreshCw size={14} />
+                  </ActionIcon>
+                </Tooltip>
+                <Tooltip label="Match channels to an EPG source">
+                  <Button
+                    size="xs"
+                    variant="subtle"
+                    color="teal"
+                    leftSection={<Wand2 size={13} />}
+                    onClick={() => setMatchEpgBySourceOpen(true)}
+                  >
+                    Match EPG
+                  </Button>
+                </Tooltip>
+              </>
+            )}
+          </Group>
+          <Flex align="center" gap="xs" wrap="wrap">
+            <Text mr={6}>
               {format(now, `dddd, ${dateYearFormat} • ${timeFormat}`)}
             </Text>
+            <Tooltip label="Back 24 hours">
+              <Button
+                size="xs"
+                variant="subtle"
+                color="gray"
+                px={8}
+                onClick={() => stepByHours(-24)}
+              >
+                -24h
+              </Button>
+            </Tooltip>
+            <Tooltip label="Back 3 hours">
+              <Button
+                size="xs"
+                variant="subtle"
+                color="gray"
+                px={8}
+                onClick={() => stepByHours(-3)}
+              >
+                -3h
+              </Button>
+            </Tooltip>
             <Tooltip label="Jump to current time">
               <ActionIcon
                 onClick={scrollToNow}
@@ -1677,16 +2195,129 @@ export default function TVChannelGuide({ startDate, endDate }) {
                 <Clock size={16} />
               </ActionIcon>
             </Tooltip>
+            <Tooltip label="Forward 3 hours">
+              <Button
+                size="xs"
+                variant="subtle"
+                color="gray"
+                px={8}
+                onClick={() => stepByHours(3)}
+              >
+                +3h
+              </Button>
+            </Tooltip>
+            <Tooltip label="Forward 24 hours">
+              <Button
+                size="xs"
+                variant="subtle"
+                color="gray"
+                px={8}
+                onClick={() => stepByHours(24)}
+              >
+                +24h
+              </Button>
+            </Tooltip>
+          </Flex>
+        </Flex>
+
+        {/* Day & Time-of-day quick jump strip */}
+        <Flex
+          justify="space-between"
+          align="center"
+          wrap="wrap"
+          gap="xs"
+          mb={10}
+          data-testid="guide-day-nav"
+        >
+          <Flex align="center" gap={6} wrap="wrap">
+            <Tooltip label="Previous days">
+              <ActionIcon
+                size="sm"
+                variant="subtle"
+                color="gray"
+                aria-label="Previous days"
+                onClick={() => setDayStripOffset((d) => Math.max(-7, d - 7))}
+                disabled={dayStripOffset <= -7}
+              >
+                <ChevronLeft size={14} />
+              </ActionIcon>
+            </Tooltip>
+            {dayOptions.map((day) => {
+              const active = day.dayStartMs === activeDayStartMs;
+              return (
+                <Button
+                  key={day.offset}
+                  size="xs"
+                  radius="xl"
+                  variant={active ? 'filled' : 'light'}
+                  color={active ? 'teal' : 'gray'}
+                  onClick={() => {
+                    if (day.isToday) {
+                      scrollToNow();
+                    } else {
+                      const targetHour = day.offset > 0 ? 8 : 12;
+                      jumpToTime(
+                        getLocalDayTimeMs(day.dayStartMs, targetHour, 0)
+                      );
+                    }
+                  }}
+                >
+                  {day.label}
+                </Button>
+              );
+            })}
+            <Tooltip label="Next week">
+              <ActionIcon
+                size="sm"
+                variant="subtle"
+                color="gray"
+                aria-label="Next days"
+                onClick={() => setDayStripOffset((d) => Math.min(28, d + 7))}
+                disabled={dayStripOffset >= 28}
+              >
+                <ChevronRight size={14} />
+              </ActionIcon>
+            </Tooltip>
+          </Flex>
+
+          <Flex align="center" gap={6} wrap="wrap">
+            {TIME_OF_DAY_PRESETS.map((preset) => {
+              const isPresetActive = activeTimePresetId === preset.id;
+              return (
+                <Tooltip
+                  key={preset.id}
+                  label={`Jump to ${preset.label} (${String(preset.hour).padStart(2, '0')}:${String(preset.minute).padStart(2, '0')})`}
+                >
+                  <Button
+                    size="xs"
+                    variant={isPresetActive ? 'filled' : 'light'}
+                    color={isPresetActive ? 'teal' : 'gray'}
+                    style={{ flexShrink: 0 }}
+                    onClick={() =>
+                      jumpToTime(
+                        getLocalDayTimeMs(
+                          activeDayStartMs,
+                          preset.hour,
+                          preset.minute
+                        )
+                      )
+                    }
+                  >
+                    {preset.id === 'primetime' ? 'Prime 20:30' : preset.label}
+                  </Button>
+                </Tooltip>
+              );
+            })}
           </Flex>
         </Flex>
 
         {/* Filter controls */}
-        <Flex gap="md" align="center">
+        <Flex gap="sm" align="center" wrap="wrap">
           <TextInput
             placeholder="Search channels..."
             value={searchQuery}
             onChange={handleChangeSearchQuery}
-            w={'250px'} // Reduced width from flex: 1
+            style={{ flex: '1 1 180px', maxWidth: '240px', minWidth: '150px' }}
             leftSection={<Search size={16} />}
             rightSection={
               searchQuery ? (
@@ -1707,7 +2338,7 @@ export default function TVChannelGuide({ startDate, endDate }) {
             data={groupOptions}
             value={selectedGroupId}
             onChange={handleGroupChange} // Use the new handler
-            w={'220px'}
+            style={{ flex: '1 1 160px', maxWidth: '220px', minWidth: '140px' }}
             clearable={allowAllGroups} // Allow clearing the selection
           />
 
@@ -1716,13 +2347,18 @@ export default function TVChannelGuide({ startDate, endDate }) {
             data={profileOptions}
             value={selectedProfileId}
             onChange={handleProfileChange} // Use the new handler
-            w={'180px'}
+            style={{ flex: '1 1 140px', maxWidth: '180px', minWidth: '130px' }}
             clearable={true} // Allow clearing the selection
           />
 
           {filtersActive && (
             <>
-              <Button variant="subtle" onClick={clearFilters} size="sm">
+              <Button
+                variant="subtle"
+                onClick={clearFilters}
+                size="sm"
+                style={{ flexShrink: 0 }}
+              >
                 Clear Filters
               </Button>
               {!isSavingPreset && (
@@ -1731,6 +2367,7 @@ export default function TVChannelGuide({ startDate, endDate }) {
                     variant="light"
                     color="teal"
                     size="sm"
+                    style={{ flexShrink: 0 }}
                     leftSection={<Bookmark size={14} />}
                     onClick={openSavePreset}
                   >
@@ -1748,6 +2385,7 @@ export default function TVChannelGuide({ startDate, endDate }) {
               onClick={openRules}
               style={{
                 backgroundColor: '#245043',
+                flexShrink: 0,
               }}
               bd={'1px solid #3BA882'}
               color="#FFFFFF"
@@ -1756,10 +2394,28 @@ export default function TVChannelGuide({ startDate, endDate }) {
             </Button>
           )}
 
-          <Text size="sm" c="dimmed">
-            {filteredChannels.length}{' '}
-            {filteredChannels.length === 1 ? 'channel' : 'channels'}
-          </Text>
+          <Switch
+            size="sm"
+            color="teal"
+            label="Group qualities"
+            checked={groupVariantsEnabled}
+            onChange={handleToggleGroupVariants}
+            data-testid="group-variants-toggle"
+            style={{ flexShrink: 0 }}
+          />
+
+          <Tooltip
+            label={`${groupedChannels.length} ${groupedChannels.length === 1 ? 'channel' : 'channels'} (${filteredChannels.length} streams)`}
+            disabled={
+              !groupVariantsEnabled ||
+              groupedChannels.length >= filteredChannels.length
+            }
+          >
+            <Text size="sm" c="dimmed" style={{ whiteSpace: 'nowrap', flexShrink: 0 }}>
+              {groupedChannels.length}{' '}
+              {groupedChannels.length === 1 ? 'channel' : 'channels'}
+            </Text>
+          </Tooltip>
         </Flex>
 
         {(isSavingPreset || filterPresets.length > 0) && (
@@ -1902,13 +2558,10 @@ export default function TVChannelGuide({ startDate, endDate }) {
       <Box
         style={{
           flexDirection: 'column',
+          flex: 1,
+          minHeight: 0,
         }}
         display={'flex'}
-        h={
-          isSavingPreset || filterPresets.length > 0
-            ? 'calc(100vh - 160px)'
-            : 'calc(100vh - 120px)'
-        }
       >
         {/* Logo header - Sticky, non-scrollable */}
         <Box
@@ -1945,6 +2598,7 @@ export default function TVChannelGuide({ startDate, endDate }) {
           >
             <Box
               ref={timelineRef}
+              className="guide-timeline-scroll"
               style={{
                 overflowX: 'auto',
                 overflowY: 'hidden',
@@ -1983,6 +2637,57 @@ export default function TVChannelGuide({ startDate, endDate }) {
           pos="relative"
         >
           <LoadingOverlay visible={isProgramsLoading || isChannelsLoading} />
+          {!isProgramsLoading && visibleViewportProgramCount === 0 && (
+            <Flex
+              align="center"
+              gap="sm"
+              wrap="wrap"
+              pos="absolute"
+              top={16}
+              left="50%"
+              style={{
+                transform: 'translateX(-50%)',
+                zIndex: 45,
+                maxWidth: '90%',
+                backgroundColor: 'rgba(24, 24, 27, 0.96)',
+                border: '1px solid rgba(251, 146, 60, 0.55)',
+                borderRadius: 10,
+                padding: '10px 16px',
+                boxShadow: '0 8px 24px rgba(0, 0, 0, 0.5)',
+              }}
+            >
+              <Text size="xs" c="gray.2">
+                No EPG programs available for these channels in this time window.
+                {activeEpgSources.length > 0
+                  ? ` (${activeEpgSources.map((s) => s.name).join(', ')})`
+                  : ''}
+              </Text>
+              <Group gap="xs">
+                {canManage && activeEpgSources.length > 0 && (
+                  <Button
+                    size="xs"
+                    variant="light"
+                    color="orange"
+                    leftSection={<RefreshCw size={12} />}
+                    loading={refreshingEpg}
+                    style={{ flexShrink: 0 }}
+                    onClick={handleRefreshEpgSources}
+                  >
+                    Refresh EPG
+                  </Button>
+                )}
+                <Button
+                  size="xs"
+                  variant="light"
+                  color="teal"
+                  style={{ flexShrink: 0 }}
+                  onClick={scrollToNow}
+                >
+                  Back to Now
+                </Button>
+              </Group>
+            </Flex>
+          )}
           {nowPosition >= 0 && (
             <Box
               ref={nowLineRef}
@@ -2014,12 +2719,12 @@ export default function TVChannelGuide({ startDate, endDate }) {
             </Box>
           )}
 
-          {filteredChannels.length > 0 ? (
+          {groupedChannels.length > 0 ? (
             <VariableSizeList
               className="guide-list-outer"
               height={virtualizedHeight}
               width={virtualizedWidth}
-              itemCount={filteredChannels.length}
+              itemCount={groupedChannels.length}
               itemSize={getItemSize}
               estimatedItemSize={PROGRAM_HEIGHT}
               itemKey={itemKey}
@@ -2027,6 +2732,14 @@ export default function TVChannelGuide({ startDate, endDate }) {
               ref={listRef}
               outerRef={guideRef}
               overscanCount={3}
+              onItemsRendered={({ visibleStartIndex, visibleStopIndex }) => {
+                setVisibleRowRange((prev) =>
+                  prev.start === visibleStartIndex &&
+                  prev.stop === visibleStopIndex
+                    ? prev
+                    : { start: visibleStartIndex, stop: visibleStopIndex }
+                );
+              }}
             >
               {GuideRow}
             </VariableSizeList>
@@ -2052,11 +2765,8 @@ export default function TVChannelGuide({ startDate, endDate }) {
               recording={recordingForProgram}
               existingRuleMode={existingRuleMode}
               existingRule={existingRule}
-              epgSourceId={
-                recordChoiceChannel?.epg_data_id
-                  ? tvgsById[recordChoiceChannel.epg_data_id]?.epg_source
-                  : null
-              }
+              channelId={recordChoiceChannel?.id}
+              epgSourceId={resolveEpgSourceIdForChannel(recordChoiceChannel)}
               onRecordOne={() =>
                 recordOne(recordChoiceProgram, recordChoiceChannel)
               }
@@ -2090,18 +2800,38 @@ export default function TVChannelGuide({ startDate, endDate }) {
       {selectedProgram && (
         <ErrorBoundary inline>
           <Suspense fallback={<LoadingOverlay />}>
-            <ProgramDetailModal
-              program={selectedProgram}
-              channel={selectedChannel}
-              recording={recordingForProgram}
-              opened={!!selectedProgram}
-              onClose={handleCloseModal}
-              onRecord={
-                canManage
-                  ? (program) => openRecordChoice(program, selectedChannel)
-                  : undefined
-              }
-            />
+            {(() => {
+              const selectedGroupEntry = getGroupEntryForChannel(selectedChannel);
+              return (
+                <ProgramDetailModal
+                  program={selectedProgram}
+                  channel={selectedChannel}
+                  variants={selectedGroupEntry?.variants}
+                  preferredChannelId={
+                    selectedGroupEntry?.preferredChannel?.id ??
+                    selectedChannel?.id
+                  }
+                  onSelectVariant={(variantChannel) =>
+                    handleSelectVariant(
+                      selectedGroupEntry?.groupKey,
+                      variantChannel
+                    )
+                  }
+                  recording={recordingForProgram}
+                  opened={!!selectedProgram}
+                  onClose={handleCloseModal}
+                  onRecord={
+                    canManage
+                      ? (program, targetChannel) =>
+                          openRecordChoice(
+                            program,
+                            targetChannel || selectedChannel
+                          )
+                      : undefined
+                  }
+                />
+              );
+            })()}
           </Suspense>
         </ErrorBoundary>
       )}
@@ -2117,6 +2847,90 @@ export default function TVChannelGuide({ startDate, endDate }) {
               programTitle={conflictState.title}
               onResolve={handleResolveConflict}
               submitting={resolvingConflict}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
+
+      {/* Multi-day EPG program search modal */}
+      {programSearchOpen && (
+        <ErrorBoundary inline>
+          <Suspense fallback={<LoadingOverlay />}>
+            <ProgramSearchModal
+              opened={programSearchOpen}
+              onClose={() => setProgramSearchOpen(false)}
+              channels={searchModalChannels}
+              channelById={channelById}
+              channelIdByTvgId={channelIdByTvgId}
+              recordingsByProgramId={recordingsByProgramId}
+              canManage={canManage}
+              onJumpToProgram={handleJumpToProgram}
+              onSelectProgram={(program, channel) => {
+                const baseChannel = channel || findChannelByTvgId(program.tvg_id);
+                const groupEntry = getGroupEntryForChannel(baseChannel);
+                setSelectedProgram(program);
+                setSelectedChannel(groupEntry?.preferredChannel || baseChannel);
+                setRecordingForProgram(
+                  recordingsByProgramId.get(program.id) || null
+                );
+              }}
+              onRecordProgram={(program, channel) => {
+                const groupEntry = getGroupEntryForChannel(channel);
+                openRecordChoice(
+                  program,
+                  groupEntry?.preferredChannel || channel
+                );
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
+
+      {/* 7-day vertical schedule modal for a single channel */}
+      {scheduleChannel && (
+        <ErrorBoundary inline>
+          <Suspense fallback={<LoadingOverlay />}>
+            <ChannelScheduleModal
+              opened={!!scheduleChannel}
+              onClose={() => setScheduleChannel(null)}
+              channel={scheduleChannel}
+              tvgsById={tvgsById}
+              epgs={epgs}
+              recordingsByProgramId={recordingsByProgramId}
+              canManage={canManage}
+              onJumpToProgram={handleJumpToProgram}
+              onSelectProgram={(program, channel) => {
+                const baseChannel = channel || scheduleChannel;
+                const groupEntry = getGroupEntryForChannel(baseChannel);
+                setSelectedProgram(program);
+                setSelectedChannel(groupEntry?.preferredChannel || baseChannel);
+                setRecordingForProgram(
+                  recordingsByProgramId.get(program.id) || null
+                );
+              }}
+              onRecordProgram={(program, channel) => {
+                const baseChannel = channel || scheduleChannel;
+                const groupEntry = getGroupEntryForChannel(baseChannel);
+                openRecordChoice(
+                  program,
+                  groupEntry?.preferredChannel || baseChannel
+                );
+              }}
+            />
+          </Suspense>
+        </ErrorBoundary>
+      )}
+      {/* Match EPG by source modal */}
+      {matchEpgBySourceOpen && (
+        <ErrorBoundary inline>
+          <Suspense fallback={<LoadingOverlay />}>
+            <EpgMatchBySourceModal
+              opened={matchEpgBySourceOpen}
+              onClose={() => setMatchEpgBySourceOpen(false)}
+              onMatched={async () => {
+                await useEPGsStore.getState().fetchEPGData();
+                scrollToNow();
+              }}
             />
           </Suspense>
         </ErrorBoundary>
