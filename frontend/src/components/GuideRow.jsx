@@ -168,6 +168,7 @@ const GuideRow = React.memo(({ index, style, data }) => {
               backgroundColor: 'rgba(0, 0, 0, 0.7)',
               zIndex: 10,
               animation: 'fadeIn 0.2s',
+              pointerEvents: 'none',
             }}
             pos="absolute"
             top={0}
@@ -218,30 +219,6 @@ const GuideRow = React.memo(({ index, style, data }) => {
             />
           </Box>
 
-          {hasVariants && (
-            <Tooltip
-              label={variants.map((v) => v.qualityLabel).join(' · ')}
-              position="right"
-              withArrow
-            >
-              <Badge
-                data-testid="variant-count-badge"
-                size="xs"
-                variant="filled"
-                color="teal"
-                style={{
-                  position: 'absolute',
-                  top: 6,
-                  right: 6,
-                  zIndex: 20,
-                  textTransform: 'none',
-                }}
-              >
-                {`${variants.length}x`}
-              </Badge>
-            </Tooltip>
-          )}
-
           <Text
             size="xs"
             fw={600}
@@ -262,40 +239,64 @@ const GuideRow = React.memo(({ index, style, data }) => {
           >
             {channel.channel_number || '-'}
           </Text>
-
-          {handleChannelScheduleClick && (
-            <Tooltip label={`7-day schedule for ${channel.name}`}>
-              <button
-                type="button"
-                aria-label={`7-day schedule for ${channel.name}`}
-                onClick={(event) => {
-                  event.stopPropagation();
-                  setMenuOpen(false);
-                  handleChannelScheduleClick(channel, event);
-                }}
-                style={{
-                  position: 'absolute',
-                  bottom: 6,
-                  left: 6,
-                  width: '22px',
-                  height: '20px',
-                  display: 'flex',
-                  backgroundColor: 'rgba(24, 24, 27, 0.9)',
-                  border: '1px solid #27272A',
-                  borderRadius: 6,
-                  color: '#3BA882',
-                  cursor: 'pointer',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  padding: 0,
-                  zIndex: 20,
-                }}
-              >
-                <CalendarDays size={12} />
-              </button>
-            </Tooltip>
-          )}
         </Flex>
+
+        {hasVariants && (
+          <Tooltip
+            label={variants.map((v) => v.qualityLabel).join(' · ')}
+            position="right"
+            withArrow
+          >
+            <Badge
+              data-testid="variant-count-badge"
+              size="xs"
+              variant="filled"
+              color="teal"
+              style={{
+                position: 'absolute',
+                top: 6,
+                right: 6,
+                zIndex: 20,
+                textTransform: 'none',
+              }}
+            >
+              {`${variants.length}x`}
+            </Badge>
+          </Tooltip>
+        )}
+
+        {handleChannelScheduleClick && (
+          <Tooltip label={`7-day schedule for ${channel.name}`}>
+            <button
+              type="button"
+              aria-label={`7-day schedule for ${channel.name}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                setMenuOpen(false);
+                handleChannelScheduleClick(channel, event);
+              }}
+              style={{
+                position: 'absolute',
+                bottom: 6,
+                left: 6,
+                width: '22px',
+                height: '20px',
+                display: 'flex',
+                backgroundColor: 'rgba(24, 24, 27, 0.9)',
+                border: '1px solid #27272A',
+                borderRadius: 6,
+                color: '#3BA882',
+                cursor: 'pointer',
+                alignItems: 'center',
+                justifyContent: 'center',
+                padding: 0,
+                zIndex: 20,
+              }}
+            >
+              <CalendarDays size={12} />
+            </button>
+          </Tooltip>
+        )}
       </Box>
     </Tooltip>
   );

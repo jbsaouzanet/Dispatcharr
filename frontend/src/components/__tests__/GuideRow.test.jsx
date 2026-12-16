@@ -936,5 +936,43 @@ describe('GuideRow', () => {
       expect(screen.queryByTestId('popover-dropdown')).not.toBeInTheDocument();
       expect(mockData.handleLogoClick).not.toHaveBeenCalled();
     });
+
+    it('keeps variant badge and 7-day schedule button unobstructed when logo tile is hovered', () => {
+      const handleChannelScheduleClick = vi.fn();
+      const data = {
+        ...mockData,
+        filteredChannels: [groupedChannel],
+        programsByChannelId: new Map([[groupedChannel.id, []]]),
+        handleChannelScheduleClick,
+      };
+
+      render(<GuideRow index={0} style={mockStyle} data={data} />);
+
+      const logo = screen
+        .getByAltText('beIN Sports 1 UHD')
+        .closest('.channel-logo');
+      fireEvent.mouseEnter(logo);
+
+      const hoverOverlay = screen.getByTestId('play-icon').parentElement;
+      const badge = screen.getByTestId('variant-count-badge');
+      const scheduleBtn = screen.getByRole('button', {
+        name: `7-day schedule for ${groupedChannel.name}`,
+      });
+
+      expect(hoverOverlay).toHaveStyle({ pointerEvents: 'none' });
+      expect(badge.parentElement).toBe(logo);
+      expect(scheduleBtn.parentElement).toBe(logo);
+      expect(Number(badge.style.zIndex)).toBeGreaterThan(
+        Number(hoverOverlay.style.zIndex)
+      );
+      expect(Number(scheduleBtn.style.zIndex)).toBeGreaterThan(
+        Number(hoverOverlay.style.zIndex)
+      );
+
+      fireEvent.click(scheduleBtn);
+      expect(handleChannelScheduleClick).toHaveBeenCalledTimes(1);
+      expect(mockData.handleLogoClick).not.toHaveBeenCalled();
+      expect(screen.queryByTestId('popover-dropdown')).not.toBeInTheDocument();
+    });
   });
 });
