@@ -158,15 +158,24 @@ function compareChannelNumbers(aChannel, bChannel) {
 }
 
 function compareCanonicalItems(a, b) {
-  if (a.hasTvgRecord !== b.hasTvgRecord) return b.hasTvgRecord ? 1 : -1;
-  if (a.hasEpgId !== b.hasEpgId) return b.hasEpgId ? 1 : -1;
   const aLogo = Boolean(a.channel.logo_id);
   const bLogo = Boolean(b.channel.logo_id);
   if (aLogo !== bLogo) return bLogo ? 1 : -1;
-  if (b.quality.rank !== a.quality.rank) return b.quality.rank - a.quality.rank;
   const numDiff = compareChannelNumbers(a.channel, b.channel);
   if (numDiff !== 0) return numDiff;
+  if (a.hasTvgRecord !== b.hasTvgRecord) return b.hasTvgRecord ? 1 : -1;
+  if (a.hasEpgId !== b.hasEpgId) return b.hasEpgId ? 1 : -1;
+  if (b.quality.rank !== a.quality.rank) return b.quality.rank - a.quality.rank;
   return a.order - b.order;
+}
+
+function getGroupMinChannelNumber(entry) {
+  let minNum = Infinity;
+  for (const v of entry.variants || []) {
+    const n = toSortableChannelNumber(v?.channel?.channel_number);
+    if (n < minNum) minNum = n;
+  }
+  return minNum;
 }
 
 function disambiguateVariants(sortedItems) {
@@ -352,11 +361,9 @@ export function groupGuideChannels(
 
   return groupedItemsList
     .sort((a, b) => {
-      const numDiff = compareChannelNumbers(
-        a.entry.canonicalChannel,
-        b.entry.canonicalChannel
-      );
-      if (numDiff !== 0) return numDiff;
+      const aMin = getGroupMinChannelNumber(a.entry);
+      const bMin = getGroupMinChannelNumber(b.entry);
+      if (aMin !== bMin) return aMin - bMin;
       return a.order - b.order;
     })
     .map((item) => item.entry);

@@ -1444,11 +1444,37 @@ describe('guideUtils', () => {
         'HD',
         'SD',
       ]);
-      expect(entry.canonicalChannel.id).toBe(5);
+      expect(entry.canonicalChannel.id).toBe(1);
       expect(entry.canonicalChannel.epg_data_id).toBe('epg-bein-1');
       expect(entry.epgChannel.id).toBe(5);
       expect(entry.preferredChannel.id).toBe(4);
       expect(entry.variantChannelIds).toEqual([5, 3, 4, 2, 1]);
+    });
+
+    it('keeps natural ascending channel order even when highest quality has a high channel number', () => {
+      const localTvgs = {
+        'epg-tf1': { tvg_id: 'tf1.fr', epg_source: 's1' },
+        'epg-fr2': { tvg_id: 'fr2.fr', epg_source: 's1' },
+        'epg-m6': { tvg_id: 'm6.fr', epg_source: 's1' },
+      };
+      const channels = [
+        { id: 1, uuid: 'u1', name: 'TF1 HD', channel_number: 1, logo_id: 1, epg_data_id: 'epg-tf1' },
+        { id: 2, uuid: 'u2', name: 'France 2 HD', channel_number: 2, logo_id: 2, epg_data_id: 'epg-fr2' },
+        { id: 3, uuid: 'u3', name: 'M6 HD', channel_number: 6, logo_id: 3, epg_data_id: 'epg-m6' },
+        { id: 101, uuid: 'u101', name: 'TF1 4K', channel_number: 801, logo_id: 1, epg_data_id: 'epg-tf1' },
+        { id: 102, uuid: 'u102', name: 'France 2 UHD', channel_number: 802, logo_id: 2, epg_data_id: 'epg-fr2' },
+      ];
+
+      const grouped = guideUtils.groupGuideChannels(channels, localTvgs, epgs);
+      expect(grouped.map((g) => g.canonicalChannel.channel_number)).toEqual([1, 2, 6]);
+      expect(grouped.map((g) => g.canonicalChannel.name)).toEqual([
+        'TF1 HD',
+        'France 2 HD',
+        'M6 HD',
+      ]);
+      // Preferred/default playback quality remains the highest quality variant
+      expect(grouped[0].preferredChannel.id).toBe(101);
+      expect(grouped[1].preferredChannel.id).toBe(102);
     });
 
     it('disambiguates duplicate quality labels within the same group', () => {

@@ -488,7 +488,9 @@ export default function TVChannelGuide({ startDate, endDate }) {
   const searchModalChannels = useMemo(
     () =>
       groupVariantsEnabled
-        ? allGroupedChannels.map((entry) => entry.canonicalChannel)
+        ? allGroupedChannels.map(
+            (entry) => entry.epgChannel || entry.canonicalChannel
+          )
         : guideChannels,
     [groupVariantsEnabled, allGroupedChannels, guideChannels]
   );
@@ -1308,7 +1310,11 @@ export default function TVChannelGuide({ startDate, endDate }) {
     (channel) => {
       const groupEntry = getGroupEntryForChannel(channel);
       setScheduleChannel(
-        groupEntry?.canonicalChannel || channel?.canonicalChannel || channel
+        groupEntry?.epgChannel ||
+          groupEntry?.canonicalChannel ||
+          channel?.epgChannel ||
+          channel?.canonicalChannel ||
+          channel
       );
     },
     [getGroupEntryForChannel]
