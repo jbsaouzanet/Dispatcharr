@@ -151,6 +151,15 @@ vi.mock('../../components/forms/Recording', () => ({
     ) : null,
 }));
 
+vi.mock('../../components/modals/DvrDoctorModal', () => ({
+  default: ({ opened, onClose }) =>
+    opened ? (
+      <div data-testid="dvr-doctor-modal">
+        <button onClick={onClose}>Close Doctor</button>
+      </div>
+    ) : null,
+}));
+
 vi.mock('../../components/ErrorBoundary', () => ({
   default: ({ children }) => <div data-testid="error-boundary">{children}</div>,
 }));
@@ -645,6 +654,14 @@ describe('DVRPage', () => {
       fireEvent.click(watchButton);
 
       expect(mockShowVideo).not.toHaveBeenCalled();
+    });
+
+    it('opens DvrDoctorModal when Doctor button is clicked', () => {
+      render(<DVRPage />);
+      fireEvent.click(screen.getByText('Doctor'));
+      expect(screen.getByTestId('dvr-doctor-modal')).toBeInTheDocument();
+      fireEvent.click(screen.getByText('Close Doctor'));
+      expect(screen.queryByTestId('dvr-doctor-modal')).not.toBeInTheDocument();
     });
   });
 });

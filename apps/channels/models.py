@@ -1480,7 +1480,11 @@ class Logo(models.Model):
 
 class Recording(models.Model):
     channel = models.ForeignKey(
-        "Channel", on_delete=models.CASCADE, related_name="recordings"
+        "Channel",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="recordings",
     )
     start_time = models.DateTimeField()
     end_time = models.DateTimeField()
@@ -1488,7 +1492,12 @@ class Recording(models.Model):
     custom_properties = models.JSONField(default=dict, blank=True, null=True)
 
     def __str__(self):
-        return f"{self.channel.name} - {self.start_time} to {self.end_time}"
+        channel_name = (
+            self.channel.name
+            if self.channel
+            else (self.custom_properties or {}).get("channel_name") or "Unknown Channel"
+        )
+        return f"{channel_name} - {self.start_time} to {self.end_time}"
 
 
 class RecurringRecordingRule(models.Model):

@@ -13,6 +13,7 @@ const ThrowError = ({ shouldThrow }) => {
 describe('ErrorBoundary', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    sessionStorage.clear();
     // Suppress console.error for cleaner test output
     vi.spyOn(console, 'error').mockImplementation(() => {});
   });
@@ -148,5 +149,41 @@ describe('ErrorBoundary', () => {
 
     expect(screen.queryByText('Something went wrong')).not.toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('auto-reloads once on dynamic import chunk errors and shows hint if still failing', () => {
+    const originalLocation = window.location;
+    const reload = vi.fn();
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: { ...originalLocation, reload },
+    });
+
+    const ThrowChunkError = () => {
+      throw new TypeError(
+        'Failed to fetch dynamically imported module: /assets/VODModal-CDq_o4vK.js'
+      );
+    };
+
+    try {
+      render(
+        <ErrorBoundary name="vod-modal">
+          <ThrowChunkError />
+        </ErrorBoundary>
+      );
+
+      expect(reload).toHaveBeenCalledTimes(1);
+      expect(
+        screen.getByText(/A newer version of Dispatcharr may have been deployed/)
+      ).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Reload page' }));
+      expect(reload).toHaveBeenCalledTimes(2);
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
   });
 });

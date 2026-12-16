@@ -10,7 +10,8 @@ ARG BASE=ghcr.io/dispatcharr/dispatcharr:0.34.1
 FROM ${BASE}
 
 COPY apps/downloads /app/apps/downloads
-COPY apps/channels/recording_conflicts.py apps/channels/dvr_split.py apps/channels/api_urls.py apps/channels/api_views.py apps/channels/models.py apps/channels/serializers.py apps/channels/tasks.py /app/apps/channels/
+COPY apps/channels/recording_conflicts.py apps/channels/dvr_split.py apps/channels/epg_matching.py apps/channels/api_urls.py apps/channels/api_views.py apps/channels/models.py apps/channels/serializers.py apps/channels/signals.py apps/channels/tasks.py /app/apps/channels/
+COPY apps/channels/migrations/0042_recording_channel_set_null.py /app/apps/channels/migrations/
 COPY apps/proxy/vod_proxy/views.py /app/apps/proxy/vod_proxy/views.py
 COPY apps/api/urls.py /app/apps/api/urls.py
 COPY dispatcharr/settings.py dispatcharr/celery.py /app/dispatcharr/

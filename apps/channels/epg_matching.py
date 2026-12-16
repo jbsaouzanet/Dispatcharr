@@ -925,3 +925,392 @@ def run_single_channel_epg_match(channel_id):
 
     finally:
         cleanup_after_matching()
+
+
+_SOURCE_PREFIX_RE = re.compile(
+    r'^(FR|BE|CH|UK|US|DE|ES|IT|PT|AR|NL|TR|PL|CA|AU)\s*\|\s*',
+    re.IGNORECASE,
+)
+_SOURCE_BRACKET_RE = re.compile(r'\[[^\]]+\]')
+_SOURCE_QUALITY_RE = re.compile(
+    r'\b(FHD|HD|SD|4K|UHD|H265|HEVC|VIP|BACKUP|RAW|LA CHAINE)\b',
+    re.IGNORECASE,
+)
+_TRAILING_NUM_RE = re.compile(r'(\d+)\s*$')
+_FOREIGN_TVG_RE = re.compile(r'\.(it|uk|pt|es|de|us|ca|qa|civ|nl|tr|ro|bg|br)$', re.IGNORECASE)
+_FOREIGN_NAME_PREFIX_RE = re.compile(r'^(IT|UK|PT|ES|DE|US|CA|AR|AF|TR|NL|RO|BG|BR)\s*\|', re.IGNORECASE)
+
+
+def _extract_trailing_number(clean_name: str):
+    m = _TRAILING_NUM_RE.search(clean_name or '')
+    return m.group(1) if m else None
+
+
+def clean_channel_name_for_source_match(name: str) -> str:
+    """Strip country prefixes, bracket tags, and quality tokens, then normalize."""
+    s = _SOURCE_PREFIX_RE.sub('', name or '')
+    s = _SOURCE_BRACKET_RE.sub('', s)
+    s = _SOURCE_QUALITY_RE.sub('', s)
+    # Collapse French elisions ("l'equipe" / "l’équipe" -> "lequipe") before tokenizing
+    s = re.sub(r"\b([ld])['’]\s*", r'\1', s, flags=re.IGNORECASE)
+    return normalize_name(s)
+
+
+def _parse_xmltv_timestamp(raw: str):
+    """Parse an XMLTV timestamp like '20261215190000 +0100' into UTC epoch seconds."""
+    from datetime import datetime, timedelta, timezone
+
+    s = (raw or '').strip()
+    if not s:
+        return None
+    try:
+        if ' ' in s:
+            dt_part, tz_part = s.split(' ', 1)
+            dt = datetime.strptime(dt_part[:14], '%Y%m%d%H%M%S')
+            if len(tz_part) >= 5 and tz_part[0] in ('+', '-'):
+                sign = 1 if tz_part[0] == '+' else -1
+                hh = int(tz_part[1:3])
+                mm = int(tz_part[3:5])
+                dt = dt - timedelta(minutes=sign * (hh * 60 + mm))
+            return int(dt.replace(tzinfo=timezone.utc).timestamp())
+        return int(datetime.strptime(s[:14], '%Y%m%d%H%M%S').replace(tzinfo=timezone.utc).timestamp())
+    except (ValueError, IndexError):
+        return None
+
+
+def _load_target_source_schedules(source, min_ts: int, max_ts: int):
+    """Load target EPGSource schedules for [min_ts, max_ts] keyed by tvg_id.
+
+    Reads the cached XMLTV file (or downloads `source.url` to cache if missing)
+    so unmapped channels are included. Falls back to DB ProgramData if needed.
+    """
+    import gzip
+    import urllib.request
+    import xml.etree.ElementTree as ET
+    from collections import defaultdict
+    from apps.epg.models import ProgramData
+
+    xml_path = source.extracted_file_path or source.file_path
+    if (not xml_path or not os.path.exists(xml_path)) and source.url:
+        try:
+            cache_dir = os.path.join('/app/media/cached_epg')
+            os.makedirs(cache_dir, exist_ok=True)
+            xml_path = os.path.join(cache_dir, f'{source.id}.xml')
+            req = urllib.request.Request(source.url, headers={'User-Agent': 'Mozilla/5.0'})
+            raw = urllib.request.urlopen(req, timeout=25).read()
+            if source.url.endswith('.gz') or raw[:2] == b'\x1f\x8b':
+                raw = gzip.decompress(raw)
+            with open(xml_path, 'wb') as fh:
+                fh.write(raw)
+        except Exception as exc:
+            logger.warning(f"Could not fetch XMLTV cache for source {source.id}: {exc}")
+            xml_path = None
+
+    progs_by_tvg = defaultdict(list)
+    if xml_path and os.path.exists(xml_path):
+        try:
+            for _, elem in ET.iterparse(xml_path, events=('end',)):
+                if elem.tag == 'programme':
+                    cid = elem.get('channel')
+                    st = _parse_xmltv_timestamp(elem.get('start'))
+                    if cid and st is not None and min_ts <= st <= max_ts:
+                        title = (elem.findtext('title') or '').strip().lower()
+                        if title:
+                            progs_by_tvg[cid].append((st, title))
+                    elem.clear()
+                elif elem.tag == 'channel':
+                    elem.clear()
+            if progs_by_tvg:
+                return progs_by_tvg
+        except Exception as exc:
+            logger.warning(f"XMLTV schedule parse fallback to DB for source {source.id}: {exc}")
+
+    # Fallback to DB ProgramData already imported for this source
+    from datetime import datetime, timezone
+    min_dt = datetime.fromtimestamp(min_ts, tz=timezone.utc)
+    max_dt = datetime.fromtimestamp(max_ts, tz=timezone.utc)
+    for tvg_id, st, title in ProgramData.objects.filter(
+        epg__epg_source_id=source.id,
+        start_time__gte=min_dt,
+        start_time__lte=max_dt,
+    ).values_list('epg__tvg_id', 'start_time', 'title'):
+        if tvg_id and title:
+            progs_by_tvg[tvg_id].append((int(st.timestamp()), title.strip().lower()))
+    return progs_by_tvg
+
+
+def match_channels_to_epg_source(
+    epg_source_id,
+    *,
+    channel_ids=None,
+    group_ids=None,
+    only_unmapped=False,
+    dry_run=False,
+    reference_epg_source_id=None,
+):
+    """Match channels (filtered by IDs or group IDs) against a single EPGSource.
+
+    When `reference_epg_source_id` (e.g. Atlas) is provided, channels that have
+    reference programs in today/tomorrow's window are matched by verifying actual
+    broadcast schedule alignment (testing 0h, +1h, -1h offsets) so wrong-channel
+    and timezone-shifted guides are avoided. Channels without reference programs
+    fall back to the 3-pass name/tvg_id matcher.
+    """
+    from collections import defaultdict
+    from datetime import datetime, timedelta, timezone
+    from django.db import transaction
+    from apps.channels.models import Channel
+    from apps.epg.models import EPGSource, ProgramData
+
+    source = EPGSource.objects.filter(id=epg_source_id).first()
+    if source is None:
+        raise ValueError(f"EPG source {epg_source_id} not found.")
+    if source.source_type == "dummy":
+        raise ValueError("Cannot batch-match channels to a dummy EPG source.")
+    if reference_epg_source_id is not None and int(reference_epg_source_id) == source.id:
+        reference_epg_source_id = None
+
+    entries = list(EPGData.objects.filter(epg_source_id=source.id))
+    by_tvg_lower = {e.tvg_id.lower(): e for e in entries if e.tvg_id}
+    by_clean = {}
+    for entry in entries:
+        cn = clean_channel_name_for_source_match(entry.name)
+        if cn and cn not in by_clean:
+            by_clean[cn] = entry
+
+    qs = Channel.objects.select_related('epg_data', 'channel_group').order_by('channel_number', 'id')
+    if channel_ids:
+        qs = qs.filter(id__in=channel_ids)
+    elif group_ids:
+        qs = qs.filter(channel_group_id__in=group_ids)
+    if only_unmapped:
+        qs = qs.filter(epg_data__isnull=True)
+
+    channels = list(qs)
+    to_update = []
+    by_method = {'schedule': 0, 'clean_name': 0, 'tvg_id': 0, 'fuzzy': 0}
+    matched_count = 0
+    unchanged_count = 0
+    skipped_count = 0
+    shifted_count = 0
+    sample_matches = []
+
+    ref_progs_by_epg = {}
+    ref_progs_by_tvg = defaultdict(list)
+    target_progs_by_tvg = {}
+    word_to_tvgs = defaultdict(set)
+
+    if reference_epg_source_id is not None:
+        now_dt = datetime.now(timezone.utc)
+        min_dt = now_dt - timedelta(hours=6)
+        max_dt = now_dt + timedelta(hours=42)
+        min_ts = int(min_dt.timestamp())
+        max_ts = int(max_dt.timestamp())
+
+        ref_progs_by_epg = defaultdict(list)
+        for eid, r_tvg, st, title in ProgramData.objects.filter(
+            epg__epg_source_id=int(reference_epg_source_id),
+            start_time__gte=min_dt,
+            start_time__lte=max_dt,
+        ).values_list('epg_id', 'epg__tvg_id', 'start_time', 'title'):
+            if title:
+                item = (int(st.timestamp()), title.strip().lower())
+                ref_progs_by_epg[eid].append(item)
+                if r_tvg:
+                    ref_progs_by_tvg[(eid, r_tvg.lower())].append(item)
+
+        target_progs_by_tvg = _load_target_source_schedules(source, min_ts, max_ts)
+        for cid, plist in target_progs_by_tvg.items():
+            for _, t in plist:
+                for w in t.split():
+                    if len(w) >= 4:
+                        word_to_tvgs[w].add(cid)
+
+    # Index best reference EPGData per tvg_id (prefer one that has programs)
+    ref_best_by_tvg = {}
+    if reference_epg_source_id is not None:
+        for (eid, r_tvg), plist in ref_progs_by_tvg.items():
+            if r_tvg not in ref_best_by_tvg or len(plist) > len(ref_best_by_tvg[r_tvg]):
+                ref_best_by_tvg[r_tvg] = plist
+
+    def match_by_schedule(ch, cn, cur_tvg):
+        if reference_epg_source_id is None:
+            return None, 0, False
+        ref_epg = ch.epg_data if (ch.epg_data and ch.epg_data.epg_source_id == int(reference_epg_source_id)) else None
+        # Treat foreign-country reference EPGs (e.g. eurosport.it, DisneyJunior.pt,
+        # AR | AL JAZEERA) as invalid baselines when matching to a domestic source.
+        if ref_epg and (
+            _FOREIGN_TVG_RE.search(ref_epg.tvg_id or '')
+            or _FOREIGN_NAME_PREFIX_RE.match(ref_epg.name or '')
+        ):
+            return None, 0, False
+
+        a_list = []
+        if ref_epg:
+            a_list = ref_progs_by_epg.get(ch.epg_data_id, [])
+        if len(a_list) < 3 and cur_tvg and not _FOREIGN_TVG_RE.search(cur_tvg):
+            a_list = ref_best_by_tvg.get(cur_tvg.lower(), [])
+        if len(a_list) < 3:
+            return None, 0, False  # No reference baseline: allow fallback
+
+        ch_num = _extract_trailing_number(cn)
+        sample_a = a_list[:30]
+        cand_counts = defaultdict(int)
+        for _, t in sample_a:
+            seen = set()
+            for w in t.split():
+                if len(w) >= 4:
+                    seen |= word_to_tvgs.get(w, set())
+            for cid in seen:
+                cand_counts[cid] += 1
+
+        cand_set = []
+        seen_c = set()
+        direct_cands = [
+            by_clean.get(cn).tvg_id if (cn and cn in by_clean) else None,
+            by_tvg_lower.get(cur_tvg.lower()).tvg_id if (cur_tvg and cur_tvg.lower() in by_tvg_lower) else None,
+        ]
+        for direct in direct_cands:
+            if direct and direct in target_progs_by_tvg and direct not in seen_c:
+                seen_c.add(direct)
+                cand_set.append(direct)
+        for cid, _ in sorted(cand_counts.items(), key=lambda x: -x[1])[:15]:
+            if cid not in seen_c:
+                seen_c.add(cid)
+                cand_set.append(cid)
+
+        scored = []
+        for cid in cand_set:
+            entry = by_tvg_lower.get(cid.lower())
+            if not entry:
+                continue
+            xlist = target_progs_by_tvg.get(cid, [])
+            if not xlist:
+                continue
+            x_clean = clean_channel_name_for_source_match(entry.name)
+            x_num = _extract_trailing_number(x_clean)
+            if ch_num and x_num and ch_num != x_num:
+                continue
+            name_sim = fuzz.ratio(cn, x_clean) if (cn and x_clean) else 0
+            tvg_match = 1 if (cur_tvg and cur_tvg.lower() == cid.lower()) else 0
+            # Never allow a bad M3U tvg_id to map completely unrelated names
+            if name_sim < 45:
+                continue
+            if name_sim < 65 and not tvg_match:
+                continue
+
+            for off in (0, 3600, -3600):
+                if off != 0 and name_sim < 70:
+                    continue
+                hits = 0
+                for st_a, t_a in sample_a:
+                    target = st_a + off
+                    for st_x, t_x in xlist:
+                        if abs(st_x - target) <= 600 and fuzz.token_set_ratio(t_a, t_x) >= 75:
+                            hits += 1
+                            break
+                ratio = hits / len(sample_a)
+                min_hits = 3 if len(sample_a) <= 5 else 4
+                min_ratio = 0.6 if len(sample_a) <= 5 else (0.35 if name_sim >= 90 else 0.45)
+                if hits >= min_hits and ratio >= min_ratio:
+                    scored.append((ratio, off == 0, name_sim, tvg_match, entry, off))
+
+        if not scored:
+            return None, 0, True  # Had baseline, no verified match -> keep existing!
+
+        best_ratio = max(s[0] for s in scored)
+        near_best = [s for s in scored if s[0] >= best_ratio - 0.12]
+        near_best.sort(key=lambda s: (s[1], s[2], s[3], s[0]), reverse=True)
+        win = near_best[0]
+        return win[4], win[5], True
+
+    try:
+        for ch in channels:
+            cn = clean_channel_name_for_source_match(ch.name)
+            cur_tvg = (ch.tvg_id or (ch.epg_data.tvg_id if ch.epg_data else '') or '').strip()
+
+            hit = None
+            method = None
+            offset_sec = 0
+
+            sched_hit, sched_off, had_ref_baseline = match_by_schedule(ch, cn, cur_tvg)
+            if sched_hit is not None:
+                hit = sched_hit
+                method = 'schedule'
+                offset_sec = sched_off
+            elif not had_ref_baseline:
+                ch_num = _extract_trailing_number(cn)
+                hit = by_clean.get(cn) if cn else None
+                method = 'clean_name' if hit else None
+
+                if not hit and cur_tvg and cur_tvg.lower() in by_tvg_lower:
+                    cand = by_tvg_lower[cur_tvg.lower()]
+                    cand_clean = clean_channel_name_for_source_match(cand.name)
+                    cand_num = _extract_trailing_number(cand_clean)
+                    if (
+                        (not cn or not cand_clean or fuzz.partial_ratio(cn, cand_clean) >= 65)
+                        and not (ch_num and cand_num and ch_num != cand_num)
+                    ):
+                        hit = cand
+                        method = 'tvg_id'
+
+                if not hit and cn and by_clean:
+                    best_score = 0
+                    best_entry = None
+                    for key, entry in by_clean.items():
+                        key_num = _extract_trailing_number(key)
+                        if ch_num and key_num and ch_num != key_num:
+                            continue
+                        score = fuzz.ratio(cn, key)
+                        if score > best_score:
+                            best_score = score
+                            best_entry = entry
+                    if best_score >= 88 and best_entry is not None:
+                        hit = best_entry
+                        method = 'fuzzy'
+
+            if hit:
+                matched_count += 1
+                by_method[method] += 1
+                if offset_sec != 0:
+                    shifted_count += 1
+                if ch.epg_data_id != hit.id:
+                    ch.epg_data = hit
+                    to_update.append(ch)
+                else:
+                    unchanged_count += 1
+
+                if len(sample_matches) < 25:
+                    sample_matches.append({
+                        'channel_id': ch.id,
+                        'channel_number': ch.channel_number,
+                        'channel_name': ch.name,
+                        'group_name': ch.channel_group.name if ch.channel_group else None,
+                        'epg_tvg_id': hit.tvg_id,
+                        'epg_name': hit.name,
+                        'method': method,
+                        'offset_seconds': offset_sec,
+                    })
+            else:
+                skipped_count += 1
+
+        if not dry_run and to_update:
+            with transaction.atomic():
+                Channel.objects.bulk_update(to_update, ['epg_data'], batch_size=200)
+
+        return {
+            'epg_source_id': source.id,
+            'epg_source_name': source.name,
+            'reference_epg_source_id': int(reference_epg_source_id) if reference_epg_source_id else None,
+            'dry_run': bool(dry_run),
+            'total_channels': len(channels),
+            'matched': matched_count,
+            'updated': len(to_update),
+            'unchanged': unchanged_count,
+            'skipped': skipped_count,
+            'shifted': shifted_count,
+            'by_method': by_method,
+            'sample_matches': sample_matches,
+        }
+    finally:
+        clear_normalize_settings_cache()

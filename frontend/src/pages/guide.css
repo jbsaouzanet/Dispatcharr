@@ -52,6 +52,12 @@
 }
 
 /* Also hide scrollbars visually across browsers for the outer container */
-.tv-guide .guide-list-outer::-webkit-scrollbar {
+.tv-guide .guide-list-outer::-webkit-scrollbar,
+.tv-guide .guide-timeline-scroll::-webkit-scrollbar {
   display: none; /* Chrome, Safari, Opera */
+}
+
+.tv-guide .guide-timeline-scroll {
+  scrollbar-width: none; /* Firefox */
+  -ms-overflow-style: none; /* IE and Edge */
 }

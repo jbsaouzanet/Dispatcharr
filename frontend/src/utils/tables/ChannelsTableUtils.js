@@ -233,3 +233,11 @@ export const buildHDHRUrl = (hdhrOutputProfileId, hdhrUrl) => {
   const base = hdhrUrl.replace(/\/$/, '');
   return `${base}/output_profile/${hdhrOutputProfileId}`;
 };
+
+export const previewCleanupDuplicateChannels = (payload) =>
+  API.previewCleanupDuplicateChannels(payload);
+
+export const cleanupDuplicateChannels = (payload) =>
+  API.cleanupDuplicateChannels(payload);
+
+export const requeryChannels = () => API.requeryChannels();

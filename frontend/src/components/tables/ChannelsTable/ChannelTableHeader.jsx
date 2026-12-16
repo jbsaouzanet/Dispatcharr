@@ -36,11 +36,13 @@ import {
   Pin,
   PinOff,
   Settings,
+  Sparkles,
   Square,
   SquareCheck,
   SquareMinus,
   SquarePen,
   SquarePlus,
+  Wand2,
 } from 'lucide-react';
 import useChannelsStore from '../../../store/channels';
 import useChannelsTableStore from '../../../store/channelsTable';
@@ -52,10 +54,14 @@ import ConfirmationDialog from '../../ConfirmationDialog';
 import useWarningsStore from '../../../store/warnings';
 import ProfileModal, { renderProfileOption } from '../../modals/ProfileModal';
 import EPGMatchModal from '../../modals/EPGMatchModal';
+import EpgMatchBySourceModal from '../../modals/EpgMatchBySourceModal';
 import AddToProfileModal from '../../modals/AddToProfileModal';
+import CleanupDuplicateChannelsModal from '../../modals/CleanupDuplicateChannelsModal';
+import useEPGsStore from '../../../store/epgs';
 import {
   addChannelProfile,
   deleteChannelProfile,
+  requeryChannels,
 } from '../../../utils/tables/ChannelsTableUtils.js';
 
 const CreateProfilePopover = React.memo(() => {
@@ -155,7 +161,10 @@ const ChannelTableHeader = ({
   const [assignNumbersModalOpen, setAssignNumbersModalOpen] = useState(false);
   const [groupManagerOpen, setGroupManagerOpen] = useState(false);
   const [epgMatchModalOpen, setEpgMatchModalOpen] = useState(false);
+  const [epgMatchBySourceOpen, setEpgMatchBySourceOpen] = useState(false);
   const [addToProfileModalOpen, setAddToProfileModalOpen] = useState(false);
+  const [cleanupDuplicatesModalOpen, setCleanupDuplicatesModalOpen] =
+    useState(false);
   const [confirmDeleteProfileOpen, setConfirmDeleteProfileOpen] =
     useState(false);
   const [profileToDelete, setProfileToDelete] = useState(null);
@@ -475,6 +484,33 @@ const ChannelTableHeader = ({
             </Button>
           </Tooltip>
 
+          <Tooltip label="Clean up duplicate channels (keep one)" openDelay={500}>
+            <Button
+              variant="default"
+              size="xs"
+              onClick={() => setCleanupDuplicatesModalOpen(true)}
+              disabled={authUser.user_level != USER_LEVELS.ADMIN}
+              leftSection={<Sparkles size={16} />}
+            >
+              Clean Up
+            </Button>
+          </Tooltip>
+
+          <Tooltip label="Match channels to a specific EPG source" openDelay={500}>
+            <Button
+              variant="light"
+              color="teal"
+              size="xs"
+              onClick={() => setEpgMatchBySourceOpen(true)}
+              disabled={authUser.user_level != USER_LEVELS.ADMIN}
+              leftSection={<Wand2 size={16} />}
+            >
+              {selectedTableIds.length > 0
+                ? `Match EPG (${selectedTableIds.length})`
+                : 'Match EPG'}
+            </Button>
+          </Tooltip>
+
           <Menu>
             <MenuTarget>
               <ActionIcon variant="default" size={30}>
@@ -572,12 +608,34 @@ const ChannelTableHeader = ({
         selectedChannelIds={selectedTableIds}
       />
 
+      <EpgMatchBySourceModal
+        opened={epgMatchBySourceOpen}
+        onClose={() => setEpgMatchBySourceOpen(false)}
+        selectedChannelIds={selectedTableIds}
+        onMatched={async () => {
+          await requeryChannels();
+          await useEPGsStore.getState().fetchEPGData();
+        }}
+      />
+
       <AddToProfileModal
         opened={addToProfileModalOpen}
         onClose={() => setAddToProfileModalOpen(false)}
         channelIds={selectedTableIds}
         profiles={profiles}
         excludeProfileId={selectedProfileId}
+      />
+
+      <CleanupDuplicateChannelsModal
+        opened={cleanupDuplicatesModalOpen}
+        onClose={() => setCleanupDuplicatesModalOpen(false)}
+        onCleaned={async () => {
+          await requeryChannels();
+          const store = useChannelsStore.getState();
+          store.fetchChannelIds();
+          store.fetchChannelGroups();
+          await store.fetchChannelProfiles();
+        }}
       />
 
       <ConfirmationDialog

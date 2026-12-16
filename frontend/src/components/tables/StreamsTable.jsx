@@ -20,6 +20,7 @@ import {
   Eye,
   EyeOff,
   Filter,
+  FolderSync,
   ListPlus,
   RotateCcw,
   Search,
@@ -65,6 +66,7 @@ import { CustomTable, useTable } from './CustomTable';
 import useBrowserStorage from '../../hooks/useBrowserStorage';
 import ConfirmationDialog from '../ConfirmationDialog';
 import CreateChannelModal from '../modals/CreateChannelModal';
+import AutoImportChannelsModal from '../modals/AutoImportChannelsModal';
 import useStreamsTableStore from '../../store/streamsTable';
 import { showNotification } from '../../utils/notificationUtils.js';
 import { requeryChannels } from '../../utils/forms/ChannelUtils.js';
@@ -260,6 +262,7 @@ const StreamsTable = ({ onReady }) => {
   // Channel creation modal state (bulk)
   const [channelNumberingModalOpen, setChannelNumberingModalOpen] =
     useState(false);
+  const [autoImportModalOpen, setAutoImportModalOpen] = useState(false);
   const [numberingMode, setNumberingMode] = useState('provider'); // 'provider', 'auto', 'highest', or 'custom'
   const [customStartNumber, setCustomStartNumber] = useState(1);
   const [rememberChoice, setRememberChoice] = useState(false);
@@ -1607,6 +1610,21 @@ const StreamsTable = ({ onReady }) => {
                 <SquarePlus size={18} />
               </Button>
             </Tooltip>
+
+            <Tooltip
+              label="Auto-import channels with default provider categories"
+              openDelay={500}
+            >
+              <Button
+                variant="light"
+                size="xs"
+                color="blue"
+                onClick={() => setAutoImportModalOpen(true)}
+                leftSection={<FolderSync size={16} />}
+              >
+                Auto-Import
+              </Button>
+            </Tooltip>
           </Flex>
 
           <Flex gap={6} wrap="nowrap" style={{ flexShrink: 0 }}>
@@ -1932,6 +1950,25 @@ const StreamsTable = ({ onReady }) => {
         selectedProfileIds={singleSelectedProfileIds}
         onProfileIdsChange={setSingleSelectedProfileIds}
         channelProfiles={channelProfiles ? Object.values(channelProfiles) : []}
+      />
+
+      <AutoImportChannelsModal
+        opened={autoImportModalOpen}
+        onClose={() => setAutoImportModalOpen(false)}
+        m3uOptions={m3uOptions}
+        groupOptions={groupOptions}
+        channelProfiles={channelProfiles ? Object.values(channelProfiles) : []}
+        selectedProfileId={selectedProfileId}
+        initialM3uIds={
+          filters.m3u_account
+            ? filters.m3u_account.split(',').filter(Boolean)
+            : []
+        }
+        initialGroupNames={
+          filters.channel_group
+            ? filters.channel_group.split(',').filter(Boolean)
+            : []
+        }
       />
 
       <ConfirmationDialog

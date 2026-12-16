@@ -14,7 +14,7 @@ import {
   Title,
   useMantineTheme,
 } from '@mantine/core';
-import { Search, SquarePlus, X } from 'lucide-react';
+import { Search, SquarePlus, Stethoscope, X } from 'lucide-react';
 import useChannelsStore from '../store/channels';
 import API from '../api';
 import useSettingsStore from '../store/settings';
@@ -26,6 +26,7 @@ const RecordingDetailsModal = lazy(
 );
 import RecurringRuleModal from '../components/forms/RecurringRuleModal.jsx';
 import RecordingCard from '../components/cards/RecordingCard.jsx';
+import DvrDoctorModal from '../components/modals/DvrDoctorModal.jsx';
 import {
   categorizeRecordings,
   filterRecordings,
@@ -90,6 +91,7 @@ const DVRPage = () => {
   const [detailsRecording, setDetailsRecording] = useState(null);
   const [ruleModal, setRuleModal] = useState({ open: false, ruleId: null });
   const [editRecording, setEditRecording] = useState(null);
+  const [doctorModalOpen, setDoctorModalOpen] = useState(false);
 
   // Filter state
   const [searchQuery, setSearchQuery] = useState('');
@@ -259,21 +261,32 @@ const DVRPage = () => {
     <Box p={10}>
       <Flex gap="md" align="center" wrap="wrap" mb={12}>
         {canManage && (
-          <Button
-            leftSection={<SquarePlus size={18} />}
-            variant="light"
-            size="sm"
-            onClick={openRecordingModal}
-            p={5}
-            color={theme.tailwind.green[5]}
-            style={{
-              borderWidth: '1px',
-              borderColor: theme.tailwind.green[5],
-              color: 'white',
-            }}
-          >
-            New Recording
-          </Button>
+          <>
+            <Button
+              leftSection={<SquarePlus size={18} />}
+              variant="light"
+              size="sm"
+              onClick={openRecordingModal}
+              p={5}
+              color={theme.tailwind.green[5]}
+              style={{
+                borderWidth: '1px',
+                borderColor: theme.tailwind.green[5],
+                color: 'white',
+              }}
+            >
+              New Recording
+            </Button>
+            <Button
+              leftSection={<Stethoscope size={16} />}
+              variant="light"
+              size="sm"
+              color="blue"
+              onClick={() => setDoctorModalOpen(true)}
+            >
+              Doctor
+            </Button>
+          </>
         )}
 
         <TextInput
@@ -434,6 +447,16 @@ const DVRPage = () => {
           onEditOccurrence={(occ) => {
             setRuleModal({ open: false, ruleId: null });
             setEditRecording(occ);
+          }}
+        />
+      )}
+
+      {canManage && (
+        <DvrDoctorModal
+          opened={doctorModalOpen}
+          onClose={() => setDoctorModalOpen(false)}
+          onCompleted={async () => {
+            await fetchRecordings();
           }}
         />
       )}

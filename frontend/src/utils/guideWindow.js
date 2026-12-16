@@ -10,11 +10,20 @@ import { PX_PER_MS } from './guideUtils.js';
 export const MS_PER_HOUR = 60 * 60 * 1000;
 export const INITIAL_LOOKBACK_MS = 1 * MS_PER_HOUR;
 export const INITIAL_FORWARD_MS = 24 * MS_PER_HOUR;
+export const TARGET_LOOKBACK_MS = 4 * MS_PER_HOUR;
+export const TARGET_FORWARD_MS = 24 * MS_PER_HOUR;
 export const CHUNK_MS = 12 * MS_PER_HOUR;
 /** Soft keep window while staying on the Guide page (~three 12h chunks). */
 export const KEEP_MS = 36 * MS_PER_HOUR;
 /** Prefetch when the viewport edge is within this distance of the loaded edge. */
 export const PREFETCH_MARGIN_MS = CHUNK_MS / 2;
+
+export const TIME_OF_DAY_PRESETS = [
+  { id: 'morning', label: 'Morning', hour: 8, minute: 0 },
+  { id: 'afternoon', label: 'Afternoon', hour: 14, minute: 0 },
+  { id: 'primetime', label: 'Prime Time', hour: 20, minute: 30 },
+  { id: 'late', label: 'Late', hour: 23, minute: 0 },
+];
 
 /**
  * @param {number} nowMs
@@ -25,6 +34,108 @@ export function getInitialWindow(nowMs) {
     startMs: nowMs - INITIAL_LOOKBACK_MS,
     endMs: nowMs + INITIAL_FORWARD_MS,
   };
+}
+
+/**
+ * Build a 28h grid window centered with 4h lookback around a jumped-to time.
+ * Keeps span <= KEEP_MS so soft-cull retains the whole fetched window.
+ *
+ * @param {number} targetMs
+ * @returns {{ startMs: number, endMs: number }}
+ */
+export function getWindowForTarget(targetMs) {
+  return {
+    startMs: targetMs - TARGET_LOOKBACK_MS,
+    endMs: targetMs + TARGET_FORWARD_MS,
+  };
+}
+
+/**
+ * Return true when `targetMs` is already inside `range` with enough forward
+ * runway so scrolling to it does not immediately show an empty right edge.
+ *
+ * @param {number} targetMs
+ * @param {{ startMs: number, endMs: number } | null | undefined} range
+ * @param {number} [rightMarginMs=4 * MS_PER_HOUR]
+ * @returns {boolean}
+ */
+export function isTargetInLoadedWindow(
+  targetMs,
+  range,
+  rightMarginMs = 4 * MS_PER_HOUR
+) {
+  if (!range) return false;
+  return targetMs >= range.startMs && targetMs <= range.endMs - rightMarginMs;
+}
+
+/**
+ * Local midnight (ms) for the calendar day containing `ms`.
+ *
+ * @param {number} ms
+ * @returns {number}
+ */
+export function getLocalDayStartMs(ms) {
+  const d = new Date(ms);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+/**
+ * Timestamp (ms) for a local hour:minute on the calendar day of `dayStartMs`.
+ *
+ * @param {number} dayStartMs
+ * @param {number} hour
+ * @param {number} [minute=0]
+ * @returns {number}
+ */
+export function getLocalDayTimeMs(dayStartMs, hour, minute = 0) {
+  const d = new Date(dayStartMs);
+  d.setHours(hour, minute, 0, 0);
+  return d.getTime();
+}
+
+/**
+ * Build day-navigation options starting from `startOffset` days relative to today.
+ *
+ * @param {number} nowMs
+ * @param {number} [numDays=7]
+ * @param {number} [startOffset=0]
+ * @returns {Array<{ offset: number, dayStartMs: number, isToday: boolean, isTomorrow: boolean, label: string }>}
+ */
+export function getDayOptions(nowMs, numDays = 7, startOffset = 0) {
+  const todayDate = new Date(nowMs);
+  todayDate.setHours(0, 0, 0, 0);
+  const options = [];
+
+  for (let i = 0; i < numDays; i++) {
+    const offset = startOffset + i;
+    const d = new Date(todayDate);
+    d.setDate(todayDate.getDate() + offset);
+    const dayStartMs = d.getTime();
+    const isToday = offset === 0;
+    const isTomorrow = offset === 1;
+    let label;
+    if (isToday) {
+      label = 'Today';
+    } else if (isTomorrow) {
+      label = 'Tomorrow';
+    } else {
+      label = d.toLocaleDateString(undefined, {
+        weekday: 'short',
+        day: 'numeric',
+        month: 'short',
+      });
+    }
+    options.push({
+      offset,
+      dayStartMs,
+      isToday,
+      isTomorrow,
+      label,
+    });
+  }
+
+  return options;
 }
 
 /**

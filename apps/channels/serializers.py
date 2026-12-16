@@ -870,7 +870,10 @@ class RecordingSerializer(serializers.ModelSerializer):
         read_only_fields = ["task_id"]
 
     def validate_channel(self, channel):
-        _require_accessible_channel(self.context, channel)
+        if channel is None and self.instance is None:
+            raise serializers.ValidationError("This field may not be null.")
+        if channel is not None:
+            _require_accessible_channel(self.context, channel)
         return channel
 
     def validate_custom_properties(self, value):
@@ -965,7 +968,10 @@ class RecurringRecordingRuleSerializer(serializers.ModelSerializer):
         read_only_fields = ["created_at", "updated_at"]
 
     def validate_channel(self, channel):
-        _require_accessible_channel(self.context, channel)
+        if channel is None and self.instance is None:
+            raise serializers.ValidationError("This field may not be null.")
+        if channel is not None:
+            _require_accessible_channel(self.context, channel)
         return channel
 
     def validate_days_of_week(self, value):

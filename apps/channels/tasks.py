@@ -3650,8 +3650,18 @@ def bulk_create_channels_from_streams(self, stream_ids, channel_profile_ids=None
         for i in range(0, total_streams, batch_size):
             batch_stream_ids = stream_ids[i:i + batch_size]
             # Fetch streams and preserve the order from batch_stream_ids
-            batch_streams_dict = {stream.id: stream for stream in Stream.objects.filter(id__in=batch_stream_ids)}
+            batch_streams_dict = {
+                stream.id: stream
+                for stream in Stream.objects.filter(id__in=batch_stream_ids).select_related("channel_group")
+            }
             batch_streams = [batch_streams_dict[stream_id] for stream_id in batch_stream_ids if stream_id in batch_streams_dict]
+
+            # Batch-fetch matching EPGData for all non-empty tvg_ids in this batch
+            batch_tvg_ids = {s.tvg_id for s in batch_streams if s.tvg_id}
+            epg_by_tvg_id = {}
+            if batch_tvg_ids:
+                for epg_id, tvg_id in EPGData.objects.filter(tvg_id__in=batch_tvg_ids).values_list("id", "tvg_id"):
+                    epg_by_tvg_id.setdefault(tvg_id, epg_id)
 
             # Send progress update
             send_websocket_update('updates', 'update', {
@@ -3710,9 +3720,8 @@ def bulk_create_channels_from_streams(self, stream_ids, channel_profile_ids=None
                         channel_data["channel_group_id"] = channel_group.id
 
                     # Attempt to find existing EPGs with the same tvg-id
-                    epgs = EPGData.objects.filter(tvg_id=stream.tvg_id)
-                    if epgs:
-                        channel_data["epg_data_id"] = epgs.first().id
+                    if stream.tvg_id and stream.tvg_id in epg_by_tvg_id:
+                        channel_data["epg_data_id"] = epg_by_tvg_id[stream.tvg_id]
 
                     channel = Channel(**channel_data)
                     channels_to_create.append(channel)
@@ -3781,6 +3790,8 @@ def bulk_create_channels_from_streams(self, stream_ids, channel_profile_ids=None
                 update = []
                 channel_stream_associations = []
                 channel_profile_memberships = []
+                all_profiles_cache = None
+                profiles_by_id_cache = {}
 
                 for channel, stream_ids, logo_url, profile_ids in zip(
                     created_channels, streams_map, logo_map, profile_map
@@ -3802,42 +3813,35 @@ def bulk_create_channels_from_streams(self, stream_ids, channel_profile_ids=None
                     # - Empty array []: add to NO profiles
                     # - Sentinel [0] or 0 in array: add to ALL profiles (explicit)
                     # - [1,2,...]: add to specified profile IDs only
-                    if profile_ids is None:
-                        # Omitted -> add to all profiles (backward compatible)
-                        all_profiles = ChannelProfile.objects.all()
+                    if profile_ids is None or (isinstance(profile_ids, list) and 0 in profile_ids):
+                        if all_profiles_cache is None:
+                            all_profiles_cache = list(ChannelProfile.objects.all())
                         channel_profile_memberships.extend([
                             ChannelProfileMembership(
                                 channel_profile=profile,
                                 channel=channel,
                                 enabled=True
                             )
-                            for profile in all_profiles
+                            for profile in all_profiles_cache
                         ])
                     elif isinstance(profile_ids, list) and len(profile_ids) == 0:
                         # Empty array -> add to no profiles
                         pass
-                    elif isinstance(profile_ids, list) and 0 in profile_ids:
-                        # Sentinel 0 -> add to all profiles (explicit)
-                        all_profiles = ChannelProfile.objects.all()
-                        channel_profile_memberships.extend([
-                            ChannelProfileMembership(
-                                channel_profile=profile,
-                                channel=channel,
-                                enabled=True
-                            )
-                            for profile in all_profiles
-                        ])
                     else:
                         # Specific profile IDs
                         try:
-                            specific_profiles = ChannelProfile.objects.filter(id__in=profile_ids)
+                            cache_key = tuple(sorted(int(pid) for pid in profile_ids))
+                            if cache_key not in profiles_by_id_cache:
+                                profiles_by_id_cache[cache_key] = list(
+                                    ChannelProfile.objects.filter(id__in=cache_key)
+                                )
                             channel_profile_memberships.extend([
                                 ChannelProfileMembership(
                                     channel_profile=profile,
                                     channel=channel,
                                     enabled=True
                                 )
-                                for profile in specific_profiles
+                                for profile in profiles_by_id_cache[cache_key]
                             ])
                         except Exception as e:
                             errors.append({
@@ -4266,3 +4270,264 @@ def set_channels_tvg_ids_from_epg(self, channel_ids):
             'error': str(e)
         })
         raise
+
+
+def resolve_auto_import_streams(
+    *,
+    m3u_account_ids=None,
+    group_names=None,
+    only_unassigned=True,
+    hide_stale=True,
+    skip_duplicate_names=True,
+):
+    """Resolve matching streams for quick auto-import grouped by provider category.
+
+    Returns ``(stream_ids, group_stats, group_m3u_pairs)``.
+    """
+    from django.db.models import Exists, F, OuterRef
+    from django.db.models.functions import Coalesce
+    from apps.channels.models import Channel, ChannelStream, Stream
+
+    qs = Stream.objects.exclude(m3u_account__is_active=False)
+
+    if m3u_account_ids:
+        qs = qs.filter(m3u_account_id__in=m3u_account_ids)
+
+    if group_names:
+        qs = qs.filter(channel_group__name__in=group_names)
+
+    if only_unassigned:
+        linked_subquery = ChannelStream.objects.filter(stream_id=OuterRef("pk"))
+        qs = qs.filter(~Exists(linked_subquery))
+
+    if hide_stale:
+        qs = qs.filter(is_stale=False)
+
+    qs = qs.order_by(
+        F("channel_group__name").asc(nulls_last=True),
+        F("stream_chno").asc(nulls_last=True),
+        "name",
+        "id",
+    )
+
+    existing_keys = set()
+    if skip_duplicate_names:
+        for ch_name, ch_group_id in Channel.objects.annotate(
+            eff_name=Coalesce("override__name", "name"),
+            eff_group_id=Coalesce("override__channel_group_id", "channel_group_id"),
+        ).values_list("eff_name", "eff_group_id"):
+            norm = (ch_name or "").strip().lower()
+            if norm:
+                existing_keys.add((norm, ch_group_id))
+
+    stream_ids = []
+    group_counts = {}
+    group_m3u_pairs = set()
+    seen_batch_keys = set()
+
+    rows = qs.values_list(
+        "id",
+        "name",
+        "channel_group_id",
+        "channel_group__name",
+        "m3u_account_id",
+    ).iterator(chunk_size=2000)
+
+    for sid, sname, group_id, group_name, m3u_id in rows:
+        if skip_duplicate_names:
+            norm = (sname or "").strip().lower()
+            if norm:
+                key = (norm, group_id)
+                if key in existing_keys or key in seen_batch_keys:
+                    continue
+                seen_batch_keys.add(key)
+
+        stream_ids.append(sid)
+        label = group_name or "Uncategorized"
+        group_counts[label] = group_counts.get(label, 0) + 1
+        if m3u_id and group_id:
+            group_m3u_pairs.add((m3u_id, group_id))
+
+    group_stats = [
+        {"name": name, "count": count}
+        for name, count in sorted(group_counts.items(), key=lambda item: item[0].lower())
+    ]
+    return stream_ids, group_stats, group_m3u_pairs
+
+
+def cleanup_duplicate_channels(
+    *,
+    match_mode="name_group",
+    merge_streams=True,
+    dry_run=False,
+):
+    """Find and optionally remove duplicate channels, keeping exactly one per group.
+
+    ``match_mode``:
+        - ``"name_group"``: same normalized effective name AND same effective category
+        - ``"name"``: same normalized effective name across all categories
+        - ``"stream"``: same exact set of linked streams
+    """
+    from collections import defaultdict
+    from django.db import transaction
+    from django.db.models import Exists, OuterRef
+    from django.db.models.functions import Coalesce
+    from apps.channels.models import (
+        Channel,
+        ChannelStream,
+        Recording,
+        RecurringRecordingRule,
+    )
+    from apps.channels.utils import rollup_catchup_for_channels
+
+    if match_mode not in {"name_group", "name", "stream"}:
+        raise ValueError(f"Unsupported match_mode: {match_mode}")
+
+    channels = list(
+        Channel.objects.annotate(
+            eff_name=Coalesce("override__name", "name"),
+            eff_group_id=Coalesce("override__channel_group_id", "channel_group_id"),
+            eff_number=Coalesce("override__channel_number", "channel_number"),
+            has_dvr=Exists(
+                Recording.objects.filter(channel_id=OuterRef("pk"))
+            )
+            | Exists(
+                RecurringRecordingRule.objects.filter(channel_id=OuterRef("pk"))
+            ),
+        )
+        .select_related("channel_group", "override__channel_group")
+        .values(
+            "id",
+            "eff_name",
+            "eff_group_id",
+            "eff_number",
+            "epg_data_id",
+            "logo_id",
+            "hidden_from_output",
+            "has_dvr",
+            "channel_group__name",
+            "override__channel_group__name",
+        )
+    )
+
+    streams_by_channel = defaultdict(list)
+    for ch_id, st_id in ChannelStream.objects.order_by("channel_id", "order", "id").values_list(
+        "channel_id", "stream_id"
+    ):
+        streams_by_channel[ch_id].append(st_id)
+
+    grouped = defaultdict(list)
+    for row in channels:
+        cid = row["id"]
+        row["stream_ids"] = streams_by_channel.get(cid, [])
+        row["group_name"] = (
+            row["override__channel_group__name"]
+            or row["channel_group__name"]
+            or "Uncategorized"
+        )
+        if match_mode == "stream":
+            if not row["stream_ids"]:
+                continue
+            key = tuple(sorted(set(row["stream_ids"])))
+        else:
+            norm = (row["eff_name"] or "").strip().lower()
+            if not norm:
+                continue
+            key = (norm, row["eff_group_id"]) if match_mode == "name_group" else norm
+        grouped[key].append(row)
+
+    def _keeper_sort_key(row):
+        return (
+            not row["has_dvr"],
+            len(row["stream_ids"]) == 0,
+            row["epg_data_id"] is None,
+            row["logo_id"] is None,
+            bool(row["hidden_from_output"]),
+            row["eff_number"] is None,
+            row["eff_number"] if row["eff_number"] is not None else 0.0,
+            row["id"],
+        )
+
+    plan = []
+    delete_ids = []
+    sample_groups = []
+
+    for rows in grouped.values():
+        if len(rows) < 2:
+            continue
+        ordered = sorted(rows, key=_keeper_sort_key)
+        keeper = ordered[0]
+        dups = ordered[1:]
+        dup_ids = [d["id"] for d in dups]
+        plan.append((keeper, dups))
+        delete_ids.extend(dup_ids)
+        if len(sample_groups) < 25:
+            sample_groups.append(
+                {
+                    "name": keeper["eff_name"],
+                    "group_name": keeper["group_name"],
+                    "keep_id": keeper["id"],
+                    "keep_number": keeper["eff_number"],
+                    "remove_count": len(dup_ids),
+                }
+            )
+
+    if dry_run:
+        return {
+            "duplicate_groups": len(plan),
+            "channels_to_keep": len(plan),
+            "channels_to_delete": len(delete_ids),
+            "sample_groups": sample_groups,
+        }
+
+    if not delete_ids:
+        return {
+            "deleted_count": 0,
+            "kept_groups": 0,
+            "merged_streams": 0,
+        }
+
+    merged_streams = 0
+    kept_ids = []
+    with transaction.atomic():
+        links_to_create = []
+        for keeper, dups in plan:
+            keeper_id = keeper["id"]
+            kept_ids.append(keeper_id)
+            dup_ids = [d["id"] for d in dups]
+
+            # Preserve any DVR recordings or recurring rules before removing duplicates.
+            Recording.objects.filter(channel_id__in=dup_ids).update(channel_id=keeper_id)
+            RecurringRecordingRule.objects.filter(channel_id__in=dup_ids).update(
+                channel_id=keeper_id
+            )
+
+            if merge_streams:
+                existing_stream_ids = set(keeper["stream_ids"])
+                next_order = len(keeper["stream_ids"])
+                for dup in dups:
+                    for sid in dup["stream_ids"]:
+                        if sid not in existing_stream_ids:
+                            existing_stream_ids.add(sid)
+                            links_to_create.append(
+                                ChannelStream(
+                                    channel_id=keeper_id,
+                                    stream_id=sid,
+                                    order=next_order,
+                                )
+                            )
+                            next_order += 1
+                            merged_streams += 1
+
+        if links_to_create:
+            ChannelStream.objects.bulk_create(links_to_create, ignore_conflicts=True)
+            rollup_catchup_for_channels(kept_ids)
+
+        for i in range(0, len(delete_ids), 500):
+            Channel.objects.filter(id__in=delete_ids[i : i + 500]).delete()
+
+    return {
+        "deleted_count": len(delete_ids),
+        "kept_groups": len(plan),
+        "merged_streams": merged_streams,
+    }

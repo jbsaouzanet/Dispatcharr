@@ -18,8 +18,10 @@ import signal
 import subprocess
 import time
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import threading
 
 logger = logging.getLogger(__name__)
 
@@ -380,18 +382,34 @@ def run_ffmpeg_with_progress(
     last_frac = -1.0
     last_emit = 0.0
 
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        if cancel_check and cancel_check():
-            proc.terminate()
-            break
-        line = line.strip()
+    # Drain stderr continuously on a background thread; FFmpeg can emit megabytes
+    # of timestamp/packet warnings (e.g. Non-monotonic DTS) that otherwise fill
+    # the OS pipe buffer and deadlock stdout progress reads.
+    stderr_tail: deque[str] = deque(maxlen=250)
+
+    def _drain_stderr():
+        if proc.stderr is None:
+            return
+        try:
+            for err_line in proc.stderr:
+                stderr_tail.append(err_line)
+        except Exception:
+            pass
+
+    stderr_thread = threading.Thread(
+        target=_drain_stderr, name="ffmpeg-stderr-drain", daemon=True
+    )
+    stderr_thread.start()
+
+    def _handle_progress_line(raw_line: str):
+        nonlocal last_frac, last_emit
+        line = raw_line.strip()
         if line.startswith("out_time_us=") or line.startswith("out_time_ms="):
             val_str = line.split("=", 1)[1].strip()
             try:
                 us = int(val_str)
             except ValueError:
-                continue
+                return
             if expected_duration > 0 and us >= 0:
                 frac = min(1.0, max(0.0, (us / 1_000_000.0) / expected_duration))
                 now = time.monotonic()
@@ -405,8 +423,67 @@ def run_ffmpeg_with_progress(
             last_frac = 1.0
             on_progress(1.0)
 
-    stderr = proc.stderr.read() if proc.stderr else ""
-    rc = proc.wait()
+    cancelled = False
+    try:
+        assert proc.stdout is not None
+        stdout_fd = None
+        try:
+            candidate_fd = proc.stdout.fileno()
+            if isinstance(candidate_fd, int):
+                stdout_fd = candidate_fd
+        except (AttributeError, OSError, ValueError):
+            stdout_fd = None
+
+        if stdout_fd is not None:
+            pending = ""
+            while True:
+                if cancel_check and cancel_check():
+                    cancelled = True
+                    proc.terminate()
+                    break
+                rlist, _, _ = select.select([stdout_fd], [], [], 0.5)
+                if not rlist:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                chunk = os.read(stdout_fd, 4096)
+                if not chunk:
+                    break
+                text = pending + chunk.decode("utf-8", errors="replace")
+                parts = text.splitlines(keepends=False)
+                if text.endswith(("\n", "\r")):
+                    pending = ""
+                else:
+                    pending = parts.pop() if parts else ""
+                for part in parts:
+                    _handle_progress_line(part)
+            if pending and not cancelled:
+                _handle_progress_line(pending)
+        else:
+            for line in proc.stdout:
+                if cancel_check and cancel_check():
+                    cancelled = True
+                    proc.terminate()
+                    break
+                _handle_progress_line(line)
+
+        if cancelled:
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        rc = proc.wait()
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        stderr_thread.join(timeout=2.0)
+
+    stderr = "".join(stderr_tail)
     if rc == 0 and on_progress and last_frac < 1.0:
         on_progress(1.0)
     return subprocess.CompletedProcess(exec_cmd, rc, "", stderr)
@@ -1179,6 +1256,39 @@ def _release_recording_process_lock(redis_client, lock_info):
         pass
 
 
+def is_recording_processing_active(recording_id: int, custom_properties: dict | None) -> bool:
+    """Return True if a processing job is genuinely active for ``recording_id``.
+
+    Cross-checks the Redis process lock when available so a stale
+    ``processing_job.status == "running"`` left behind by a crashed worker or
+    container restart does not permanently block retries.
+    """
+    job = (custom_properties or {}).get("processing_job") or {}
+    if job.get("status") != "running":
+        return False
+
+    try:
+        from core.utils import RedisClient
+
+        r = RedisClient.get_client()
+        if r is not None:
+            return bool(r.exists(f"dvr:recording_process:{recording_id}"))
+    except Exception:
+        pass
+
+    updated_at = job.get("updated_at")
+    if isinstance(updated_at, str) and updated_at:
+        try:
+            ts = datetime.fromisoformat(updated_at)
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            age = (datetime.now(timezone.utc) - ts).total_seconds()
+            return age < 6 * 3600
+        except ValueError:
+            pass
+    return True
+
+
 def process_recording_media(
     recording_id: int,
     *,
@@ -1615,3 +1725,523 @@ def process_recording_media(
         return f"error:{exc}"
     finally:
         _release_recording_process_lock(redis_client, lock_info)
+
+
+_CLIP_SUFFIX_RE = re.compile(
+    r"^(?P<stem>.+?)\s*\((?P<suffix>Q\d+|1st Half|2nd Half|Part\s*\d+|No Ads)\)$",
+    re.IGNORECASE,
+)
+_FILENAME_TS_RE = re.compile(
+    r"(?P<y>\d{4})(?P<m>\d{2})(?P<d>\d{2})_(?P<H>\d{2})(?P<M>\d{2})(?P<S>\d{2})"
+)
+_VIDEO_EXTS = frozenset({".mkv", ".mp4", ".ts"})
+
+
+def _classify_clip_suffix(suffix: str) -> tuple[str, str]:
+    s = suffix.strip()
+    low = s.lower()
+    if low.startswith("q"):
+        return "quarter", s.upper()
+    if "half" in low:
+        return "half", "1st Half" if low.startswith("1") else "2nd Half"
+    if low.startswith("part"):
+        num = re.sub(r"[^0-9]", "", s)
+        return "part", f"Part {num}" if num else s
+    return "no_ads", "No Ads"
+
+
+def _infer_recording_title(file_path: str, base_stem: str) -> str:
+    """Derive a human-readable show/event title from a recording's folder layout."""
+    parent_dir = os.path.dirname(os.path.abspath(file_path))
+    folder_name = os.path.basename(parent_dir)
+    grandparent_name = os.path.basename(os.path.dirname(parent_dir))
+
+    # Season subfolder (e.g. TV_Shows/Show Name/Season 01/S01E02.mkv)
+    if re.match(r"^(season|saison)\s*\d+$", folder_name, re.IGNORECASE) and grandparent_name:
+        candidate = grandparent_name
+    elif folder_name and folder_name.lower() not in {"recordings", "tv_shows", "movies", "tv", "koofr"}:
+        candidate = folder_name
+    else:
+        candidate = _FILENAME_TS_RE.sub("", base_stem).strip(" _-") or base_stem
+
+    # Normalize multiple spaces left by _safe_name while keeping readable separators
+    return re.sub(r"\s{2,}", " — ", candidate).strip()
+
+
+def _parse_start_time_from_stem(base_stem: str, fallback_mtime: float) -> datetime:
+    m = _FILENAME_TS_RE.search(base_stem)
+    if m:
+        try:
+            return datetime(
+                int(m.group("y")),
+                int(m.group("m")),
+                int(m.group("d")),
+                int(m.group("H")),
+                int(m.group("M")),
+                int(m.group("S")),
+                tzinfo=timezone.utc,
+            )
+        except ValueError:
+            pass
+    return datetime.fromtimestamp(fallback_mtime, tz=timezone.utc)
+
+
+def _clip_sort_key(clip: dict):
+    label = (clip.get("label") or "").lower()
+    if label == "no ads":
+        return (0, 0, label)
+    m_q = re.match(r"q(\d+)", label)
+    if m_q:
+        return (1, int(m_q.group(1)), label)
+    if label.startswith("1st"):
+        return (2, 1, label)
+    if label.startswith("2nd"):
+        return (2, 2, label)
+    m_p = re.match(r"part\s*(\d+)", label)
+    if m_p:
+        return (3, int(m_p.group(1)), label)
+    return (4, 0, label)
+
+
+def run_dvr_doctor(
+    *,
+    dry_run: bool = False,
+    cleanup_missing_db: bool = False,
+    scan_roots: list[str] | None = None,
+) -> dict:
+    """Scan DVR storage roots to restore lost recordings, repair clips/paths/jobs, and optionally clean broken rows."""
+    from datetime import timedelta
+    from django.utils import timezone as dj_tz
+    from apps.channels.models import Channel, Recording
+    from apps.epg.models import ProgramData
+    from core.models import CoreSettings
+
+    roots_candidates = []
+    if scan_roots:
+        roots_candidates.extend(scan_roots)
+    else:
+        try:
+            roots_candidates.append(CoreSettings.get_dvr_library_root())
+        except Exception:
+            pass
+        roots_candidates.extend(["/data/recordings", "/data/recordings/koofr"])
+
+    existing_recs = list(Recording.objects.select_related("channel").order_by("id"))
+    for rec in existing_recs:
+        fp = (rec.custom_properties or {}).get("file_path")
+        if isinstance(fp, str) and fp:
+            parent = os.path.dirname(fp)
+            if os.path.isdir(parent):
+                # Add root up to /data/recordings* if present, else parent
+                roots_candidates.append(parent)
+
+    roots: list[str] = []
+    seen_roots: set[str] = set()
+    for root in roots_candidates:
+        if not root or not os.path.isdir(root):
+            continue
+        real = os.path.realpath(root)
+        # Skip if already inside a previously added root
+        if any(real == sr or real.startswith(sr + os.sep) for sr in seen_roots):
+            continue
+        seen_roots.add(real)
+        roots.append(os.path.abspath(root))
+
+    # Walk video files across all scan roots, grouping primary + derived clips
+    disk_groups: dict[tuple[str, str], dict] = {}
+    seen_real_files: set[str] = set()
+
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                stem, ext = os.path.splitext(fname)
+                if ext.lower() not in _VIDEO_EXTS:
+                    continue
+                fpath = os.path.join(dirpath, fname)
+                try:
+                    real_fp = os.path.realpath(fpath)
+                    if real_fp in seen_real_files:
+                        continue
+                    size_bytes = os.path.getsize(fpath)
+                    if size_bytes <= 0:
+                        continue
+                    mtime = os.path.getmtime(fpath)
+                except OSError:
+                    continue
+                seen_real_files.add(real_fp)
+
+                m_clip = _CLIP_SUFFIX_RE.match(stem)
+                if m_clip:
+                    base_stem = m_clip.group("stem").strip()
+                    suffix = m_clip.group("suffix").strip()
+                    kind, label = _classify_clip_suffix(suffix)
+                    key = (os.path.abspath(dirpath), base_stem)
+                    grp = disk_groups.setdefault(
+                        key,
+                        {
+                            "dir": os.path.abspath(dirpath),
+                            "base_stem": base_stem,
+                            "primary": None,
+                            "clips": [],
+                        },
+                    )
+                    grp["clips"].append(
+                        {
+                            "file_path": os.path.abspath(fpath),
+                            "file_name": fname,
+                            "size_bytes": size_bytes,
+                            "mtime": mtime,
+                            "kind": kind,
+                            "label": label,
+                        }
+                    )
+                else:
+                    key = (os.path.abspath(dirpath), stem)
+                    grp = disk_groups.setdefault(
+                        key,
+                        {
+                            "dir": os.path.abspath(dirpath),
+                            "base_stem": stem,
+                            "primary": None,
+                            "clips": [],
+                        },
+                    )
+                    # Prefer the largest file if somehow two extensions share stem
+                    if grp["primary"] is None or size_bytes > grp["primary"]["size_bytes"]:
+                        grp["primary"] = {
+                            "file_path": os.path.abspath(fpath),
+                            "file_name": fname,
+                            "size_bytes": size_bytes,
+                            "mtime": mtime,
+                        }
+
+    # Index existing DB recordings by known file paths & basenames
+    db_by_path: dict[str, Recording] = {}
+    db_by_clip_path: dict[str, Recording] = {}
+    for rec in existing_recs:
+        cp = rec.custom_properties or {}
+        fp = cp.get("file_path")
+        if isinstance(fp, str) and fp:
+            db_by_path[os.path.abspath(fp)] = rec
+            try:
+                db_by_path[os.path.realpath(fp)] = rec
+            except OSError:
+                pass
+        for c in cp.get("derived_clips") or []:
+            if isinstance(c, dict) and isinstance(c.get("file_path"), str) and c.get("file_path"):
+                db_by_clip_path[os.path.abspath(c["file_path"])] = rec
+                try:
+                    db_by_clip_path[os.path.realpath(c["file_path"])] = rec
+                except OSError:
+                    pass
+
+    # Index disk groups by primary basename + parent folder for moved-file relinking
+    groups_by_filename: dict[str, list[dict]] = {}
+    for grp in disk_groups.values():
+        if grp["primary"]:
+            groups_by_filename.setdefault(grp["primary"]["file_name"], []).append(grp)
+
+    matched_group_keys: set[tuple[str, str]] = set()
+    now_dt = dj_tz.now()
+
+    repaired_items = []
+    broken_items = []
+    stale_jobs_cleared = 0
+    clips_relinked_count = 0
+    removed_broken_count = 0
+
+    for rec in existing_recs:
+        cp = dict(rec.custom_properties or {}) if isinstance(rec.custom_properties, dict) else {}
+        fp = cp.get("file_path")
+        fp_abs = os.path.abspath(fp) if isinstance(fp, str) and fp else None
+        status = cp.get("status", "")
+        rec_changed = False
+        repair_reasons = []
+
+        # 1) Clear stale "running" processing jobs whose Redis lock is gone
+        if (cp.get("processing_job") or {}).get("status") == "running" and not is_recording_processing_active(rec.id, cp):
+            stale_jobs_cleared += 1
+            repair_reasons.append("stale_job_cleared")
+            if not dry_run:
+                cp["processing_job"] = {
+                    **cp["processing_job"],
+                    "status": "error",
+                    "stage": "error",
+                    "reason": "stale_job_recovered",
+                }
+                rec_changed = True
+
+        # 2) Match this recording to a disk group (direct path, clip path, or moved file)
+        matched_grp = None
+        for key, grp in disk_groups.items():
+            if grp["primary"] and fp_abs and (
+                grp["primary"]["file_path"] == fp_abs
+                or os.path.realpath(grp["primary"]["file_path"]) == os.path.realpath(fp_abs)
+            ):
+                matched_grp = grp
+                matched_group_keys.add(key)
+                break
+            if any(
+                c["file_path"] in db_by_clip_path and db_by_clip_path[c["file_path"]].id == rec.id
+                for c in grp["clips"]
+            ):
+                matched_grp = grp
+                matched_group_keys.add(key)
+                break
+
+        # Moved file relink (e.g. /data/recordings/... -> /data/recordings/koofr/...)
+        if matched_grp is None and fp_abs and not os.path.exists(fp_abs):
+            fname = os.path.basename(fp_abs)
+            candidates = groups_by_filename.get(fname, [])
+            if len(candidates) == 1:
+                matched_grp = candidates[0]
+                matched_group_keys.add((matched_grp["dir"], matched_grp["base_stem"]))
+                repair_reasons.append("file_relinked")
+                if not dry_run:
+                    cp["file_path"] = matched_grp["primary"]["file_path"]
+                    cp["file_name"] = matched_grp["primary"]["file_name"]
+                    cp["file_url"] = f"/api/channels/recordings/{rec.id}/file/"
+                    cp["output_file_url"] = cp["file_url"]
+                    rec_changed = True
+
+        # 3) Re-link any unrecorded derived clips on disk beside this recording
+        if matched_grp and matched_grp["clips"]:
+            existing_clips = [c for c in (cp.get("derived_clips") or []) if isinstance(c, dict)]
+            existing_clip_paths = {
+                os.path.abspath(c["file_path"])
+                for c in existing_clips
+                if isinstance(c.get("file_path"), str) and c.get("file_path")
+            }
+            missing_clips = [
+                c for c in matched_grp["clips"] if c["file_path"] not in existing_clip_paths
+            ]
+            if missing_clips:
+                clips_relinked_count += len(missing_clips)
+                repair_reasons.append(f"relinked_{len(missing_clips)}_clips")
+                if not dry_run:
+                    for mc in sorted(missing_clips, key=_clip_sort_key):
+                        clip_id = uuid.uuid4().hex[:10]
+                        probed = probe_media_info(mc["file_path"])
+                        dur = probed["duration"] if probed else 0.0
+                        existing_clips.append(
+                            {
+                                "id": clip_id,
+                                "label": mc["label"],
+                                "kind": mc["kind"],
+                                "file_path": mc["file_path"],
+                                "file_name": mc["file_name"],
+                                "file_url": f"/api/channels/recordings/{rec.id}/clips/{clip_id}/file/",
+                                "duration_sec": round(dur, 2),
+                                "size_bytes": mc["size_bytes"],
+                                "ads_removed": False,
+                                "created_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                        )
+                    existing_clips.sort(key=_clip_sort_key)
+                    cp["derived_clips"] = existing_clips
+                    rec_changed = True
+
+        # 4) Detect broken finished DB recordings whose files are missing everywhere
+        has_any_clip_on_disk = any(
+            isinstance(c, dict) and isinstance(c.get("file_path"), str) and os.path.exists(c["file_path"])
+            for c in (cp.get("derived_clips") or [])
+        )
+        primary_exists = bool(
+            (matched_grp and matched_grp["primary"] and os.path.exists(matched_grp["primary"]["file_path"]))
+            or (fp_abs and os.path.exists(fp_abs))
+        )
+        is_finished = status in ("completed", "stopped", "interrupted") or rec.end_time < now_dt
+        if is_finished and not primary_exists and not has_any_clip_on_disk:
+            title = (cp.get("program") or {}).get("title") or (rec.channel.name if rec.channel else f"Recording #{rec.id}")
+            broken_items.append({"id": rec.id, "title": title, "file_path": fp})
+            if not dry_run and cleanup_missing_db:
+                rec.delete()
+                removed_broken_count += 1
+                continue
+
+        if repair_reasons:
+            title = (cp.get("program") or {}).get("title") or (rec.channel.name if rec.channel else f"Recording #{rec.id}")
+            repaired_items.append({"id": rec.id, "title": title, "repairs": repair_reasons})
+            if rec_changed and not dry_run:
+                Recording.objects.filter(pk=rec.id).update(custom_properties=cp)
+
+    # 5) Restore orphaned recordings found on disk that are not in the DB
+    restored_items = []
+    for key, grp in sorted(disk_groups.items(), key=lambda item: (item[0][0].lower(), item[0][1].lower())):
+        if key in matched_group_keys:
+            continue
+        primary = grp["primary"]
+        anchor = primary or (grp["clips"][0] if grp["clips"] else None)
+        if not anchor:
+            continue
+
+        title = _infer_recording_title(anchor["file_path"], grp["base_stem"])
+        start_dt = _parse_start_time_from_stem(grp["base_stem"], anchor["mtime"])
+        total_size = (primary["size_bytes"] if primary else 0) + sum(
+            c["size_bytes"] for c in grp["clips"]
+        )
+
+        if dry_run:
+            restored_items.append(
+                {
+                    "title": title,
+                    "file_name": anchor["file_name"],
+                    "start_time": start_dt.isoformat(),
+                    "clips_count": len(grp["clips"]),
+                    "size_bytes": total_size,
+                    "original_missing": primary is None,
+                }
+            )
+            continue
+
+        # Probe actual duration when restoring
+        duration_sec = 0.0
+        if primary:
+            probed = probe_media_info(primary["file_path"])
+            if probed:
+                duration_sec = probed["duration"]
+        elif grp["clips"]:
+            for c in grp["clips"]:
+                probed = probe_media_info(c["file_path"])
+                if probed:
+                    duration_sec += probed["duration"]
+        if duration_sec <= 0:
+            fallback_dur = (anchor["mtime"] - start_dt.timestamp())
+            duration_sec = max(60.0, fallback_dur) if fallback_dur > 0 else 3600.0
+        end_dt = start_dt + timedelta(seconds=duration_sec)
+
+        # Best-effort match to an existing Channel via EPG program history
+        matched_channel = None
+        poster_logo_id = None
+        prog_desc = ""
+        try:
+            prog = (
+                ProgramData.objects.filter(
+                    title__iexact=title,
+                    start_time__gte=start_dt - timedelta(minutes=30),
+                    start_time__lte=start_dt + timedelta(minutes=30),
+                )
+                .select_related("epg")
+                .first()
+            )
+            if prog:
+                prog_desc = prog.description or ""
+                if prog.epg_id:
+                    matched_channel = Channel.objects.filter(epg_data_id=prog.epg_id).first()
+                    if matched_channel:
+                        poster_logo_id = matched_channel.logo_id
+        except Exception:
+            pass
+
+        rec_cp = {
+            "status": "completed",
+            "program": {
+                "title": title,
+                "description": prog_desc,
+            },
+            "recovered_by_doctor": True,
+            "recovered_at": datetime.now(timezone.utc).isoformat(),
+        }
+        if poster_logo_id:
+            rec_cp["poster_logo_id"] = poster_logo_id
+        if matched_channel:
+            rec_cp["channel_name"] = matched_channel.name
+            rec_cp["channel_number"] = matched_channel.channel_number
+
+        rec = Recording.objects.create(
+            channel=matched_channel,
+            start_time=start_dt,
+            end_time=end_dt,
+            custom_properties=rec_cp,
+        )
+
+        if primary:
+            rec_cp["file_path"] = primary["file_path"]
+            rec_cp["file_name"] = primary["file_name"]
+            rec_cp["file_url"] = f"/api/channels/recordings/{rec.id}/file/"
+            rec_cp["output_file_url"] = rec_cp["file_url"]
+        else:
+            rec_cp["original_deleted"] = True
+
+        # Attach derived clips
+        if grp["clips"]:
+            derived = []
+            for mc in sorted(grp["clips"], key=_clip_sort_key):
+                clip_id = uuid.uuid4().hex[:10]
+                probed_c = probe_media_info(mc["file_path"])
+                c_dur = probed_c["duration"] if probed_c else 0.0
+                derived.append(
+                    {
+                        "id": clip_id,
+                        "label": mc["label"],
+                        "kind": mc["kind"],
+                        "file_path": mc["file_path"],
+                        "file_name": mc["file_name"],
+                        "file_url": f"/api/channels/recordings/{rec.id}/clips/{clip_id}/file/",
+                        "duration_sec": round(c_dur, 2),
+                        "size_bytes": mc["size_bytes"],
+                        "ads_removed": False,
+                        "created_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+            rec_cp["derived_clips"] = derived
+
+        # Attach existing EDL if present beside the recording
+        if primary:
+            stem_dir = os.path.dirname(primary["file_path"])
+            for entry in os.listdir(stem_dir):
+                if entry.startswith(".dvr_") and entry.endswith("_clips"):
+                    cand_edl = os.path.join(stem_dir, entry, f"{grp['base_stem']}.edl")
+                    if os.path.isfile(cand_edl):
+                        rec_cp["comskip"] = {
+                            "status": "completed",
+                            "mode": "non_destructive",
+                            "progress": 100,
+                            "edl": f"{grp['base_stem']}.edl",
+                        }
+                        break
+
+        Recording.objects.filter(pk=rec.id).update(custom_properties=rec_cp)
+        restored_items.append(
+            {
+                "id": rec.id,
+                "title": title,
+                "file_name": anchor["file_name"],
+                "start_time": start_dt.isoformat(),
+                "clips_count": len(grp["clips"]),
+                "size_bytes": total_size,
+                "original_missing": primary is None,
+            }
+        )
+
+    if not dry_run and (restored_items or repaired_items or removed_broken_count):
+        try:
+            from core.utils import send_websocket_update
+
+            send_websocket_update(
+                "updates",
+                "update",
+                {
+                    "success": True,
+                    "type": "recordings_refreshed",
+                    "restored": len(restored_items),
+                    "repaired": len(repaired_items),
+                },
+            )
+        except Exception:
+            pass
+
+    return {
+        "restored_count": len(restored_items),
+        "repaired_count": len(repaired_items),
+        "clips_relinked_count": clips_relinked_count,
+        "stale_jobs_cleared": stale_jobs_cleared,
+        "broken_db_count": len(broken_items),
+        "removed_broken_count": removed_broken_count,
+        "restored_items": restored_items,
+        "repaired_items": repaired_items,
+        "broken_items": broken_items,
+    }

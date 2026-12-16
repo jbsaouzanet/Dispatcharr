@@ -132,6 +132,17 @@ vi.mock('../../modals/CreateChannelModal', () => ({
     ) : null,
 }));
 
+vi.mock('../../modals/AutoImportChannelsModal', () => ({
+  default: ({ opened, onClose }) =>
+    opened ? (
+      <div data-testid="auto-import-modal">
+        <button data-testid="auto-import-close" onClick={onClose}>
+          Close
+        </button>
+      </div>
+    ) : null,
+}));
+
 vi.mock('../CustomTable', () => ({
   CustomTable: () => (
     <div data-testid="custom-table">
@@ -289,6 +300,7 @@ vi.mock('lucide-react', () => ({
   Eye: () => <svg data-testid="icon-eye" />,
   EyeOff: () => <svg data-testid="icon-eye-off" />,
   Filter: () => <svg data-testid="icon-filter" />,
+  FolderSync: () => <svg data-testid="icon-folder-sync" />,
   ListPlus: () => <svg data-testid="icon-list-plus" />,
   RotateCcw: () => <svg data-testid="icon-rotate-ccw" />,
   Search: () => <svg data-testid="icon-search" />,
@@ -1199,6 +1211,23 @@ describe('StreamsTable', () => {
       );
       fireEvent.click(getByText('Preview Stream'));
       expect(mockShowVideo).toHaveBeenCalled();
+    });
+  });
+
+  describe('Auto-Import modal', () => {
+    it('opens AutoImportChannelsModal when Auto-Import button is clicked', () => {
+      render(<StreamsTable />);
+      expect(
+        screen.queryByTestId('auto-import-modal')
+      ).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByText('Auto-Import').closest('button'));
+      expect(screen.getByTestId('auto-import-modal')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByTestId('auto-import-close'));
+      expect(
+        screen.queryByTestId('auto-import-modal')
+      ).not.toBeInTheDocument();
     });
   });
 });

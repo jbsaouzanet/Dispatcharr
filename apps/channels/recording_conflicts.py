@@ -283,6 +283,8 @@ def analyze_recording_conflicts(
         rec_end = _normalize_aware(rec.end_time)
         if not (rec_start - turnaround < end_time and rec_end + turnaround > start_time):
             continue
+        if not rec.channel_id or not rec.channel:
+            continue
         c_profiles = channel_profiles_cache.get(rec.channel_id)
         if c_profiles is None:
             c_profiles = get_channel_profiles(rec.channel)
@@ -604,6 +606,8 @@ def find_blocking_dvr_for_profiles(
         if rec_start > horizon or rec_end <= now:
             continue
 
+        if not rec.channel_id or not rec.channel:
+            continue
         c_profiles = channel_profiles_cache.get(rec.channel_id)
         if c_profiles is None:
             c_profiles = get_channel_profiles(rec.channel)

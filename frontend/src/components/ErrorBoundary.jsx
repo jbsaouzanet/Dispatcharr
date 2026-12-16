@@ -1,5 +1,9 @@
 import React from 'react';
 import { X } from 'lucide-react';
+import {
+  isChunkLoadError,
+  tryReloadForChunkError,
+} from '../utils/chunkReload';
 
 const redactDiagnosticText = (value) => {
   if (!value) return '';
@@ -33,6 +37,10 @@ class ErrorBoundary extends React.Component {
       componentStack: errorInfo.componentStack,
       route: window.location.pathname,
     });
+
+    if (isChunkLoadError(error)) {
+      tryReloadForChunkError();
+    }
 
     this.symbolication = this.symbolicate(error, errorInfo);
   }
@@ -116,6 +124,10 @@ class ErrorBoundary extends React.Component {
     this.setState({ dismissed: true });
   };
 
+  reloadPage = () => {
+    window.location.reload();
+  };
+
   componentWillUnmount() {
     clearTimeout(this.copyStatusTimer);
   }
@@ -126,6 +138,7 @@ class ErrorBoundary extends React.Component {
 
       const { inline } = this.props;
       const Heading = inline ? 'h2' : 'h1';
+      const chunkError = isChunkLoadError(this.state.error);
       const panel = (
         <section
           style={{
@@ -158,12 +171,21 @@ class ErrorBoundary extends React.Component {
           </button>
           <Heading style={{ marginTop: 0 }}>Something went wrong</Heading>
           <p>{this.state.error?.message || 'An unexpected error occurred.'}</p>
+          {chunkError && (
+            <p style={{ color: '#e4e4e7', fontSize: 14 }}>
+              A newer version of Dispatcharr may have been deployed. Reload the
+              page to load the latest application files.
+            </p>
+          )}
           <p style={{ color: '#a1a1aa', fontSize: 14 }}>
             Copy the diagnostic report when asking for support. It contains
             the error and React component stacks, route, build mode, and
             browser.
           </p>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            <button type="button" onClick={this.reloadPage}>
+              Reload page
+            </button>
             <button
               type="button"
               onClick={this.copyDiagnosticReport}

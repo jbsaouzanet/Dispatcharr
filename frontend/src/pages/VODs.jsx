@@ -249,7 +249,7 @@ const VODsPage = () => {
         ) : (
           <>
             <Grid gutter="md">
-              <ErrorBoundary inline>
+              <ErrorBoundary inline name="vod-grid">
                 <Suspense fallback={<Loader />}>
                   {getDisplayData().map((item) => (
                     <GridCol
@@ -285,7 +285,7 @@ const VODsPage = () => {
       </Stack>
 
       {/* Series Episodes Modal */}
-      <ErrorBoundary inline>
+      <ErrorBoundary inline name="series-modal">
         <Suspense fallback={<LoadingOverlay />}>
           <SeriesModal
             series={selectedSeries}
@@ -296,7 +296,7 @@ const VODsPage = () => {
       </ErrorBoundary>
 
       {/* VOD Details Modal */}
-      <ErrorBoundary inline>
+      <ErrorBoundary inline name="vod-modal">
         <Suspense fallback={<LoadingOverlay />}>
           <VODModal
             vod={selectedVOD}

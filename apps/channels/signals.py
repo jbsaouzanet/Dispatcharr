@@ -1,7 +1,7 @@
 # apps/channels/signals.py
 
 from django.db import transaction
-from django.db.models.signals import m2m_changed, pre_save, post_save, post_delete
+from django.db.models.signals import m2m_changed, pre_save, post_save, pre_delete, post_delete
 from django.dispatch import receiver
 from django.utils.timezone import now, is_aware, make_aware
 from celery.result import AsyncResult
@@ -426,6 +426,31 @@ def schedule_task_on_save(sender, instance, created, **kwargs):
 @receiver(post_delete, sender=Recording)
 def revoke_task_on_delete(sender, instance, **kwargs):
     revoke_task(instance.task_id)
+
+
+@receiver(pre_delete, sender=Channel)
+def preserve_recordings_on_channel_delete(sender, instance, **kwargs):
+    """Snapshot channel metadata onto recordings before SET_NULL clears channel_id.
+
+    Finished/in-progress recordings stay in Previously Recorded; future unstarted
+    recordings without files have their scheduled Celery task revoked.
+    """
+    current_time = now()
+    for rec in Recording.objects.filter(channel_id=instance.id):
+        cp = dict(rec.custom_properties or {}) if isinstance(rec.custom_properties, dict) else {}
+        if not cp.get("channel_name"):
+            cp["channel_name"] = instance.name
+        if cp.get("channel_number") is None and instance.channel_number is not None:
+            cp["channel_number"] = instance.channel_number
+        Recording.objects.filter(pk=rec.pk).update(custom_properties=cp)
+
+        rec_status = cp.get("status", "")
+        if (
+            rec.task_id
+            and rec.start_time > current_time
+            and rec_status not in ("recording", "completed", "stopped", "interrupted")
+        ):
+            revoke_task(rec.task_id)
 
 
 @receiver([post_save, post_delete], sender=ChannelStream)

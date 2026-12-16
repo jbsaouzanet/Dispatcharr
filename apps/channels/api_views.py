@@ -2584,6 +2584,165 @@ class ChannelViewSet(viewsets.ModelViewSet):
             "status": "started"
         }, status=status.HTTP_202_ACCEPTED)
 
+    @staticmethod
+    def _parse_auto_import_filters(data):
+        payload = data if isinstance(data, dict) else {}
+        raw_m3u_ids = payload.get("m3u_account_ids") or []
+        m3u_account_ids = []
+        if isinstance(raw_m3u_ids, list):
+            for val in raw_m3u_ids:
+                try:
+                    m3u_account_ids.append(int(val))
+                except (TypeError, ValueError):
+                    pass
+
+        raw_groups = payload.get("group_names") or []
+        group_names = (
+            [str(g) for g in raw_groups if g is not None and str(g) != ""]
+            if isinstance(raw_groups, list)
+            else []
+        )
+
+        return {
+            "m3u_account_ids": m3u_account_ids or None,
+            "group_names": group_names or None,
+            "only_unassigned": _parse_request_bool(payload.get("only_unassigned"), default=True),
+            "hide_stale": _parse_request_bool(payload.get("hide_stale"), default=True),
+            "skip_duplicate_names": _parse_request_bool(
+                payload.get("skip_duplicate_names"), default=True
+            ),
+        }
+
+    @action(
+        detail=False,
+        methods=["post"],
+        url_path="auto-import/preview",
+        permission_classes=[IsAdmin],
+    )
+    def auto_import_preview(self, request):
+        from .tasks import resolve_auto_import_streams
+
+        filters = self._parse_auto_import_filters(request.data)
+        stream_ids, group_stats, _ = resolve_auto_import_streams(**filters)
+        return Response(
+            {
+                "stream_count": len(stream_ids),
+                "group_count": len(group_stats),
+                "groups": group_stats,
+            }
+        )
+
+    @action(
+        detail=False,
+        methods=["post"],
+        url_path="auto-import",
+        permission_classes=[IsAdmin],
+    )
+    def auto_import(self, request):
+        from .tasks import bulk_create_channels_from_streams, resolve_auto_import_streams
+
+        data = request.data if isinstance(request.data, dict) else {}
+        filters = self._parse_auto_import_filters(data)
+        channel_profile_ids = data.get("channel_profile_ids")
+        if channel_profile_ids is not None and not isinstance(channel_profile_ids, list):
+            channel_profile_ids = [channel_profile_ids]
+        starting_channel_number = data.get("starting_channel_number")
+        enable_auto_sync = _parse_request_bool(data.get("enable_auto_sync"), default=False)
+
+        stream_ids, group_stats, group_m3u_pairs = resolve_auto_import_streams(**filters)
+
+        if enable_auto_sync and group_m3u_pairs:
+            if starting_channel_number is None:
+                sync_mode = "provider"
+            elif starting_channel_number == 0:
+                sync_mode = "next_available"
+            else:
+                sync_mode = "fixed"
+
+            for m3u_id, group_id in group_m3u_pairs:
+                rel, _ = ChannelGroupM3UAccount.objects.get_or_create(
+                    m3u_account_id=m3u_id,
+                    channel_group_id=group_id,
+                    defaults={"enabled": True, "auto_channel_sync": True},
+                )
+                props = dict(rel.custom_properties or {}) if isinstance(rel.custom_properties, dict) else {}
+                props["channel_numbering_mode"] = sync_mode
+                if channel_profile_ids is not None:
+                    props["channel_profile_ids"] = channel_profile_ids
+                rel.enabled = True
+                rel.auto_channel_sync = True
+                rel.custom_properties = props
+                rel.save(update_fields=["enabled", "auto_channel_sync", "custom_properties"])
+
+        if not stream_ids:
+            return Response(
+                {
+                    "status": "no_streams",
+                    "stream_count": 0,
+                    "group_count": 0,
+                    "message": "No matching streams to import.",
+                },
+                status=status.HTTP_200_OK,
+            )
+
+        task = bulk_create_channels_from_streams.delay(
+            stream_ids, channel_profile_ids, starting_channel_number
+        )
+        return Response(
+            {
+                "task_id": task.id,
+                "status": "started",
+                "stream_count": len(stream_ids),
+                "group_count": len(group_stats),
+                "message": f"Auto-import started for {len(stream_ids)} streams across {len(group_stats)} categories",
+            },
+            status=status.HTTP_202_ACCEPTED,
+        )
+
+    @action(
+        detail=False,
+        methods=["post"],
+        url_path="cleanup-duplicates/preview",
+        permission_classes=[IsAdmin],
+    )
+    def cleanup_duplicates_preview(self, request):
+        from .tasks import cleanup_duplicate_channels
+
+        data = request.data if isinstance(request.data, dict) else {}
+        match_mode = str(data.get("match_mode") or "name_group")
+        merge_streams = _parse_request_bool(data.get("merge_streams"), default=True)
+        try:
+            result = cleanup_duplicate_channels(
+                match_mode=match_mode,
+                merge_streams=merge_streams,
+                dry_run=True,
+            )
+        except ValueError as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(result)
+
+    @action(
+        detail=False,
+        methods=["post"],
+        url_path="cleanup-duplicates",
+        permission_classes=[IsAdmin],
+    )
+    def cleanup_duplicates(self, request):
+        from .tasks import cleanup_duplicate_channels
+
+        data = request.data if isinstance(request.data, dict) else {}
+        match_mode = str(data.get("match_mode") or "name_group")
+        merge_streams = _parse_request_bool(data.get("merge_streams"), default=True)
+        try:
+            result = cleanup_duplicate_channels(
+                match_mode=match_mode,
+                merge_streams=merge_streams,
+                dry_run=False,
+            )
+        except ValueError as exc:
+            return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        return Response(result)
+
     # ─────────────────────────────────────────────────────────
     # 6) EPG Fuzzy Matching
     # ─────────────────────────────────────────────────────────
@@ -2619,6 +2778,69 @@ class ChannelViewSet(viewsets.ModelViewSet):
         return Response(
             {"message": message}, status=status.HTTP_202_ACCEPTED
         )
+
+    @extend_schema(
+        methods=["POST"],
+        description="Match selected channels or channel groups against a specific EPG source.",
+    )
+    @action(detail=False, methods=["post"], url_path="match-epg-source", permission_classes=[IsAdmin])
+    def match_epg_source(self, request):
+        from .epg_matching import match_channels_to_epg_source
+        from apps.epg.tasks import refresh_epg_data
+
+        epg_source_id = request.data.get("epg_source_id")
+        if epg_source_id in (None, ""):
+            return Response(
+                {"error": "epg_source_id is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            epg_source_id = int(epg_source_id)
+        except (TypeError, ValueError):
+            return Response(
+                {"error": "epg_source_id must be an integer."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        channel_ids = request.data.get("channel_ids") or None
+        group_ids = request.data.get("group_ids") or None
+        only_unmapped = bool(request.data.get("only_unmapped", False))
+        dry_run = bool(request.data.get("dry_run", False))
+        refresh_after = bool(request.data.get("refresh_after", True))
+        ref_source_raw = request.data.get("reference_epg_source_id")
+        reference_epg_source_id = None
+        if ref_source_raw not in (None, ""):
+            try:
+                reference_epg_source_id = int(ref_source_raw)
+            except (TypeError, ValueError):
+                return Response(
+                    {"error": "reference_epg_source_id must be an integer."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+        try:
+            result = match_channels_to_epg_source(
+                epg_source_id,
+                channel_ids=channel_ids,
+                group_ids=group_ids,
+                only_unmapped=only_unmapped,
+                dry_run=dry_run,
+                reference_epg_source_id=reference_epg_source_id,
+            )
+        except ValueError as exc:
+            return Response(
+                {"error": str(exc)},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        refresh_started = False
+        if not dry_run and refresh_after:
+            refresh_epg_data.delay(epg_source_id, force=True)
+            refresh_started = True
+
+        result["refresh_started"] = refresh_started
+        return Response(result, status=status.HTTP_200_OK)
 
     @extend_schema(
         methods=["POST"],
@@ -3731,6 +3953,8 @@ class RecordingViewSet(viewsets.ModelViewSet):
             'refresh_artwork',
             'update_metadata',
             'check_conflicts',
+            'doctor',
+            'doctor_preview',
         ):
             return [IsAdminOrDVRManager()]
         return permissions_for_action(self, default=IsAdminOrDVRManager)
@@ -3873,10 +4097,11 @@ class RecordingViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="comskip")
     def comskip(self, request, pk=None):
         """Trigger non-destructive comskip processing for this recording."""
+        from .dvr_split import is_recording_processing_active
         from .tasks import comskip_process_recording
         rec = self.get_object()
         cp = rec.custom_properties or {}
-        if (cp.get("processing_job") or {}).get("status") == "running":
+        if is_recording_processing_active(rec.id, cp):
             return Response(
                 {"success": False, "error": "A processing job is already running for this recording."},
                 status=status.HTTP_409_CONFLICT,
@@ -3890,12 +4115,12 @@ class RecordingViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="process")
     def process(self, request, pk=None):
         """Trigger non-destructive ad removal and/or splitting for this recording."""
-        from .dvr_split import VALID_SPLIT_MODES
+        from .dvr_split import VALID_SPLIT_MODES, is_recording_processing_active
         from .tasks import process_recording_media_task
 
         rec = self.get_object()
         cp = rec.custom_properties or {}
-        if (cp.get("processing_job") or {}).get("status") == "running":
+        if is_recording_processing_active(rec.id, cp):
             return Response(
                 {"success": False, "error": "A processing job is already running for this recording."},
                 status=status.HTTP_409_CONFLICT,
@@ -4202,10 +4427,14 @@ class RecordingViewSet(viewsets.ModelViewSet):
         instance.save(update_fields=["custom_properties"])
 
         # send_websocket_update offloads async_to_sync to a real OS thread when gevent is active.
-        channel_uuid = str(instance.channel.uuid)
+        channel_uuid = str(instance.channel.uuid) if instance.channel else None
         recording_id = instance.id
         task_id = instance.task_id
-        channel_name = instance.channel.name
+        channel_name = (
+            instance.channel.name
+            if instance.channel
+            else (instance.custom_properties or {}).get("channel_name") or ""
+        )
 
         try:
             from core.utils import send_websocket_update
@@ -4222,11 +4451,12 @@ class RecordingViewSet(viewsets.ModelViewSet):
         # broadcasts) that would otherwise add 5-15 s to the HTTP response time.
         def _background_stop():
             try:
-                stopped = _stop_dvr_clients(channel_uuid, recording_id=recording_id)
-                if stopped:
-                    logger.info(
-                        f"Stopped {stopped} DVR client(s) for channel {channel_uuid} (recording stopped early)"
-                    )
+                if channel_uuid:
+                    stopped = _stop_dvr_clients(channel_uuid, recording_id=recording_id)
+                    if stopped:
+                        logger.info(
+                            f"Stopped {stopped} DVR client(s) for channel {channel_uuid} (recording stopped early)"
+                        )
             except Exception as e:
                 logger.debug(f"Unable to stop DVR clients for stopped recording: {e}")
 
@@ -4291,7 +4521,11 @@ class RecordingViewSet(viewsets.ModelViewSet):
                 "recording_id": instance.id,
                 "new_end_time": new_end_time.isoformat(),
                 "extra_minutes": extra_minutes,
-                "channel": instance.channel.name,
+                "channel": (
+                    instance.channel.name
+                    if instance.channel
+                    else (instance.custom_properties or {}).get("channel_name") or ""
+                ),
             })
         except Exception:
             pass
@@ -4318,8 +4552,14 @@ class RecordingViewSet(viewsets.ModelViewSet):
                 cp = rec.custom_properties or {}
                 program = cp.get("program") or {}
 
+                channel_name = (
+                    rec.channel.name
+                    if rec.channel
+                    else cp.get("channel_name") or ""
+                )
+                channel_logo_id = rec.channel.logo_id if rec.channel else None
                 poster_logo_id, poster_url = _resolve_poster_for_program(
-                    rec.channel.name, program, channel_logo_id=rec.channel.logo_id,
+                    channel_name, program, channel_logo_id=channel_logo_id,
                 )
 
                 # Refresh and merge to avoid overwriting concurrent changes.
@@ -4328,7 +4568,8 @@ class RecordingViewSet(viewsets.ModelViewSet):
                 fresh_cp = rec.custom_properties or {}
                 updated = False
                 is_channel_logo_fallback = (
-                    poster_logo_id == rec.channel.logo_id
+                    channel_logo_id is not None
+                    and poster_logo_id == channel_logo_id
                     and not poster_url
                 )
                 if program and program.get("id"):
@@ -4431,7 +4672,11 @@ class RecordingViewSet(viewsets.ModelViewSet):
         """
         instance = self.get_object()
         recording_id = instance.pk
-        channel_name = instance.channel.name
+        channel_name = (
+            instance.channel.name
+            if instance.channel
+            else (instance.custom_properties or {}).get("channel_name") or ""
+        )
 
         # Capture paths before deletion. Resolve under /data/recordings so a
         # poisoned custom_properties value cannot escape that tree.
@@ -4451,7 +4696,7 @@ class RecordingViewSet(viewsets.ModelViewSet):
             clips_dir = _resolve_recording_storage_path(
                 clips_dir_for_recording(anchor_path, recording_id)
             )
-        channel_uuid = str(instance.channel.uuid)
+        channel_uuid = str(instance.channel.uuid) if instance.channel else None
 
         # Stop writes "stopped" before remux. remux_success is only set at finalize,
         # so a delete in that gap still needs recording_end (cancelled).
@@ -4466,7 +4711,7 @@ class RecordingViewSet(viewsets.ModelViewSet):
                 user = getattr(request, "user", None)
                 log_system_event(
                     'recording_end',
-                    channel_id=instance.channel.uuid,
+                    channel_id=instance.channel.uuid if instance.channel else None,
                     channel_name=channel_name,
                     recording_id=recording_id,
                     **_dvr_recording_end_payload(
@@ -4549,7 +4794,7 @@ class RecordingViewSet(viewsets.ModelViewSet):
             # stopped (stop() writes "stopped" before its background teardown
             # finishes). Completed/upcoming deletes have no client to tear down;
             # _stop_dvr_clients exact-matches by recording id either way.
-            if rec_status in ("recording", "stopped"):
+            if rec_status in ("recording", "stopped") and channel_uuid:
                 try:
                     stopped = _stop_dvr_clients(channel_uuid, recording_id=recording_id)
                     if stopped:
@@ -4585,6 +4830,30 @@ class RecordingViewSet(viewsets.ModelViewSet):
         threading.Thread(target=_background_cancel, daemon=True).start()
 
         return response
+
+    @action(detail=False, methods=["post"], url_path="doctor/preview")
+    def doctor_preview(self, request):
+        """Scan DVR recording roots for orphaned recordings, missing clips, and stale jobs."""
+        from .dvr_split import run_dvr_doctor
+
+        data = request.data if isinstance(request.data, dict) else {}
+        cleanup_missing_db = _parse_request_bool(
+            data.get("cleanup_missing_db"), default=False
+        )
+        result = run_dvr_doctor(dry_run=True, cleanup_missing_db=cleanup_missing_db)
+        return Response(result)
+
+    @action(detail=False, methods=["post"], url_path="doctor")
+    def doctor(self, request):
+        """Restore orphaned DVR recordings from disk and repair broken/stale entries."""
+        from .dvr_split import run_dvr_doctor
+
+        data = request.data if isinstance(request.data, dict) else {}
+        cleanup_missing_db = _parse_request_bool(
+            data.get("cleanup_missing_db"), default=False
+        )
+        result = run_dvr_doctor(dry_run=False, cleanup_missing_db=cleanup_missing_db)
+        return Response(result)
 
 
 class ComskipConfigAPIView(APIView):

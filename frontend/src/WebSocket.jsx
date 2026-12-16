@@ -1032,6 +1032,7 @@ export const WebsocketProvider = ({ children }) => {
                 await API.requeryChannels();
                 await API.requeryStreams();
                 useChannelsStore.getState().fetchChannelIds();
+                useChannelsStore.getState().fetchChannelGroups();
                 await useChannelsStore.getState().fetchChannelProfiles();
                 console.log('Channels refreshed after bulk creation');
               } catch (error) {

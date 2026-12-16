@@ -35,6 +35,10 @@ export const getAllStreamIds = (params) => {
 export const getStreamFilterOptions = (params) => {
   return API.getStreamFilterOptions(params);
 };
+export const previewAutoImportChannels = (payload) =>
+  API.previewAutoImportChannels(payload);
+export const autoImportChannels = (payload) =>
+  API.autoImportChannels(payload);
 
 export const getStatsTooltip = (stats) => {
   // Build compact display (resolution + video codec)

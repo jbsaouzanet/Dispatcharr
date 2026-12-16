@@ -1223,6 +1223,63 @@ export default class API {
     }
   }
 
+  static async previewAutoImportChannels(payload = {}) {
+    try {
+      return await request(
+        `${host}/api/channels/channels/auto-import/preview/`,
+        {
+          method: 'POST',
+          body: payload,
+        }
+      );
+    } catch (e) {
+      errorNotification('Failed to preview auto-import', e);
+      throw e;
+    }
+  }
+
+  static async autoImportChannels(payload = {}) {
+    try {
+      return await request(`${host}/api/channels/channels/auto-import/`, {
+        method: 'POST',
+        body: payload,
+      });
+    } catch (e) {
+      errorNotification('Failed to start auto-import', e);
+      throw e;
+    }
+  }
+
+  static async previewCleanupDuplicateChannels(payload = {}) {
+    try {
+      return await request(
+        `${host}/api/channels/channels/cleanup-duplicates/preview/`,
+        {
+          method: 'POST',
+          body: payload,
+        }
+      );
+    } catch (e) {
+      errorNotification('Failed to preview duplicate channel cleanup', e);
+      throw e;
+    }
+  }
+
+  static async cleanupDuplicateChannels(payload = {}) {
+    try {
+      return await request(
+        `${host}/api/channels/channels/cleanup-duplicates/`,
+        {
+          method: 'POST',
+          body: payload,
+        }
+      );
+    } catch (e) {
+      errorNotification('Failed to clean up duplicate channels', e);
+      throw e;
+    }
+  }
+
   static async getStreams(ids = null) {
     try {
       const params = new URLSearchParams();
@@ -2022,6 +2079,20 @@ export default class API {
     } catch (e) {
       console.warn('Failed to retrieve program detail', e);
       return null;
+    }
+  }
+
+  static async searchPrograms(params = new URLSearchParams()) {
+    try {
+      const qs = params.toString();
+      const url = qs
+        ? `${host}/api/epg/programs/search/?${qs}`
+        : `${host}/api/epg/programs/search/`;
+      const response = await request(url);
+      return response;
+    } catch (e) {
+      errorNotification('Failed to search EPG programs', e);
+      return { count: 0, next: null, previous: null, results: [] };
     }
   }
 
@@ -2833,6 +2904,26 @@ export default class API {
     }
   }
 
+  static async matchEpgBySource(payload) {
+    try {
+      const response = await request(
+        `${host}/api/channels/channels/match-epg-source/`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+        }
+      );
+
+      return response;
+    } catch (e) {
+      errorNotification('Failed to match EPG source', e);
+      throw e;
+    }
+  }
+
   static async matchChannelEpg(channelId) {
     try {
       const response = await request(
@@ -3512,6 +3603,30 @@ export default class API {
       );
     } catch (e) {
       errorNotification('Failed to delete clip', e);
+      throw e;
+    }
+  }
+
+  static async previewDvrDoctor(payload = {}) {
+    try {
+      return await request(`${host}/api/channels/recordings/doctor/preview/`, {
+        method: 'POST',
+        body: payload,
+      });
+    } catch (e) {
+      errorNotification('Failed to run DVR Doctor scan', e);
+      throw e;
+    }
+  }
+
+  static async runDvrDoctor(payload = {}) {
+    try {
+      return await request(`${host}/api/channels/recordings/doctor/`, {
+        method: 'POST',
+        body: payload,
+      });
+    } catch (e) {
+      errorNotification('Failed to run DVR Doctor repair', e);
       throw e;
     }
   }

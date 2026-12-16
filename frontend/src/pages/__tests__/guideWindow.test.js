@@ -8,7 +8,12 @@ import {
   PREFETCH_MARGIN_MS,
   appendWindowParams,
   cullProgramsToKeepWindow,
+  getDayOptions,
   getInitialWindow,
+  getLocalDayStartMs,
+  getLocalDayTimeMs,
+  getWindowForTarget,
+  isTargetInLoadedWindow,
   mergeProgramsById,
   nextChunkBackward,
   nextChunkForward,
@@ -186,6 +191,47 @@ describe('guideWindow', () => {
       expect(result.programs.map((p) => p.id)).toContain('mid');
       expect(result.programs.map((p) => p.id)).toContain('new');
       expect(result.rangeEndMs - result.rangeStartMs).toBe(KEEP_MS);
+    });
+  });
+
+  describe('multi-day navigation helpers', () => {
+    it('builds a 28h window centered around a jumped-to target', () => {
+      const target = nowMs + 48 * MS_PER_HOUR;
+      const win = getWindowForTarget(target);
+      expect(win.startMs).toBe(target - 4 * MS_PER_HOUR);
+      expect(win.endMs).toBe(target + 24 * MS_PER_HOUR);
+      expect(win.endMs - win.startMs).toBeLessThanOrEqual(KEEP_MS);
+    });
+
+    it('detects whether targetMs is comfortably inside the loaded range', () => {
+      const range = { startMs: nowMs, endMs: nowMs + 24 * MS_PER_HOUR };
+      expect(isTargetInLoadedWindow(nowMs + 2 * MS_PER_HOUR, range)).toBe(true);
+      expect(isTargetInLoadedWindow(nowMs + 21 * MS_PER_HOUR, range)).toBe(false);
+      expect(isTargetInLoadedWindow(nowMs - 1, range)).toBe(false);
+      expect(isTargetInLoadedWindow(nowMs, null)).toBe(false);
+    });
+
+    it('computes local day start and time-of-day timestamps', () => {
+      const dayStart = getLocalDayStartMs(nowMs);
+      const primeTime = getLocalDayTimeMs(dayStart, 20, 30);
+      const d = new Date(primeTime);
+      expect(d.getHours()).toBe(20);
+      expect(d.getMinutes()).toBe(30);
+      expect(d.getSeconds()).toBe(0);
+    });
+
+    it('generates 7 day options with Today and Tomorrow labels', () => {
+      const days = getDayOptions(nowMs, 7, 0);
+      expect(days).toHaveLength(7);
+      expect(days[0].label).toBe('Today');
+      expect(days[0].isToday).toBe(true);
+      expect(days[1].label).toBe('Tomorrow');
+      expect(days[1].isTomorrow).toBe(true);
+      expect(days[6].offset).toBe(6);
+
+      const nextWeek = getDayOptions(nowMs, 7, 7);
+      expect(nextWeek[0].offset).toBe(7);
+      expect(nextWeek[0].isToday).toBe(false);
     });
   });
 });

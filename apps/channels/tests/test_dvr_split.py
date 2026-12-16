@@ -486,3 +486,53 @@ class NonDestructiveProcessAndAPITests(TestCase):
             self.assertFalse(os.path.exists(cdir))
             self.assertFalse(os.path.exists(clip2_path))
             self.assertFalse(os.path.exists(self.orig_path))
+
+    def test_run_ffmpeg_with_progress_drains_large_stderr_without_deadlock(self):
+        import sys
+        from apps.channels.dvr_split import run_ffmpeg_with_progress
+
+        # Spawn a tiny python child pretending to be ffmpeg: write >250 KB to stderr
+        # (exceeding the 64 KB OS pipe buffer) while emitting -progress lines on stdout.
+        script = (
+            "import sys\n"
+            "for i in range(4000):\n"
+            "    sys.stderr.write(f'Non-monotonic DTS warning line {i:04d} padding padding padding\\n')\n"
+            "sys.stderr.flush()\n"
+            "sys.stdout.write('out_time_us=5000000\\n')\n"
+            "sys.stdout.write('progress=end\\n')\n"
+            "sys.stdout.flush()\n"
+        )
+        seen = []
+        import subprocess as real_subprocess
+
+        real_proc = real_subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdout=real_subprocess.PIPE,
+            stderr=real_subprocess.PIPE,
+            text=True,
+            errors="replace",
+            bufsize=1,
+        )
+        with mock.patch("apps.channels.dvr_split.subprocess.Popen", return_value=real_proc):
+            res = run_ffmpeg_with_progress(
+                ["ffmpeg", "-y", "-i", "in.mkv", "out.mkv"],
+                expected_duration=10.0,
+                on_progress=seen.append,
+            )
+
+        self.assertEqual(res.returncode, 0)
+        self.assertIn(1.0, seen)
+        self.assertIn("Non-monotonic DTS warning line 3999", res.stderr)
+
+    def test_is_recording_processing_active_recovers_stale_running_without_redis_lock(self):
+        from apps.channels.dvr_split import is_recording_processing_active
+
+        cp = {"processing_job": {"status": "running", "percent": 70}}
+        fake_redis = mock.Mock()
+        fake_redis.exists.return_value = 0
+        with mock.patch("core.utils.RedisClient.get_client", return_value=fake_redis):
+            self.assertFalse(is_recording_processing_active(self.recording.id, cp))
+
+        fake_redis.exists.return_value = 1
+        with mock.patch("core.utils.RedisClient.get_client", return_value=fake_redis):
+            self.assertTrue(is_recording_processing_active(self.recording.id, cp))

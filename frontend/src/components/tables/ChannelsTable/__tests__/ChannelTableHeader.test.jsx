@@ -12,6 +12,7 @@ vi.mock('../../../../store/warnings', () => ({ default: vi.fn() }));
 vi.mock('../../../../utils/tables/ChannelsTableUtils.js', () => ({
   addChannelProfile: vi.fn(),
   deleteChannelProfile: vi.fn(),
+  requeryChannels: vi.fn().mockResolvedValue(undefined),
 }));
 
 // ── Child component mocks ──────────────────────────────────────────────────────
@@ -63,6 +64,35 @@ vi.mock('../../../modals/AddToProfileModal', () => ({
         <button onClick={onClose}>Close Add To Profile</button>
       </div>
     ) : null,
+}));
+
+vi.mock('../../../modals/CleanupDuplicateChannelsModal', () => ({
+  default: ({ opened, onClose }) =>
+    opened ? (
+      <div data-testid="cleanup-duplicates-modal">
+        <button onClick={onClose}>Close Cleanup Duplicates</button>
+      </div>
+    ) : null,
+}));
+
+vi.mock('../../../modals/EpgMatchBySourceModal', () => ({
+  default: ({ opened, onClose, selectedChannelIds }) =>
+    opened ? (
+      <div data-testid="epg-match-by-source-modal">
+        <span data-testid="epg-match-by-source-ids">
+          {JSON.stringify(selectedChannelIds)}
+        </span>
+        <button onClick={onClose}>Close Match EPG Source</button>
+      </div>
+    ) : null,
+}));
+
+vi.mock('../../../../store/epgs', () => ({
+  default: {
+    getState: () => ({
+      fetchEPGData: vi.fn().mockResolvedValue(undefined),
+    }),
+  },
 }));
 
 vi.mock('../../../ConfirmationDialog', () => ({
@@ -214,11 +244,13 @@ vi.mock('lucide-react', () => ({
   Pin: () => <svg data-testid="icon-pin" />,
   PinOff: () => <svg data-testid="icon-pin-off" />,
   Settings: () => <svg data-testid="icon-settings" />,
+  Sparkles: () => <svg data-testid="icon-sparkles" />,
   Square: () => <svg data-testid="icon-square" />,
   SquareCheck: () => <svg data-testid="icon-square-check" />,
   SquareMinus: () => <svg data-testid="icon-square-minus" />,
   SquarePen: () => <svg data-testid="icon-square-pen" />,
   SquarePlus: () => <svg data-testid="icon-square-plus" />,
+  Wand2: () => <svg data-testid="icon-wand2" />,
 }));
 
 // ── Imports after mocks ────────────────────────────────────────────────────────
@@ -708,6 +740,22 @@ describe('ChannelTableHeader', () => {
       expect(screen.getByTestId('epg-match-modal')).toBeInTheDocument();
     });
 
+    it('opens EpgMatchBySourceModal when Match EPG button is clicked', () => {
+      setupMocks({ userLevel: ADMIN });
+      render(
+        <ChannelTableHeader
+          {...makeDefaultProps({ selectedTableIds: ['ch-1', 'ch-2'] })}
+        />
+      );
+      fireEvent.click(screen.getByText('Match EPG (2)'));
+      expect(
+        screen.getByTestId('epg-match-by-source-modal')
+      ).toBeInTheDocument();
+      expect(
+        screen.getByTestId('epg-match-by-source-ids')
+      ).toHaveTextContent('["ch-1","ch-2"]');
+    });
+
     it('shows selected count in Auto-Match label when rows are selected', () => {
       setupMocks({ userLevel: ADMIN });
       render(
@@ -866,6 +914,19 @@ describe('ChannelTableHeader', () => {
       expect(
         screen.getByText('Auto-Match EPG').closest('button')
       ).toBeDisabled();
+    });
+
+    it('Clean Up button opens modal for admin and is disabled for non-admin', () => {
+      setupMocks({ userLevel: STANDARD });
+      const { rerender } = render(<ChannelTableHeader {...makeDefaultProps()} />);
+      expect(screen.getByText('Clean Up').closest('button')).toBeDisabled();
+
+      setupMocks();
+      rerender(<ChannelTableHeader {...makeDefaultProps()} />);
+      fireEvent.click(screen.getByText('Clean Up').closest('button'));
+      expect(
+        screen.getByTestId('cleanup-duplicates-modal')
+      ).toBeInTheDocument();
     });
   });
 });
