@@ -1817,5 +1817,45 @@ describe('guideUtils', () => {
       expect(grouped[1].isGroup).toBe(true);
       expect(grouped[1].variants.map((v) => v.channel.id)).toEqual([1056, 1055]);
     });
+
+    it('merges Unicode superscript SUPERHD (ˢᵁᴾᴱᴿᴴᴰ) with SD/HD/FHD/H265 variants', () => {
+      const localTvgs = {
+        'epg-bein-1': { tvg_id: 'bein1.fr', epg_source: 's1' },
+      };
+      const chHd = { id: 945, uuid: 'u945', name: 'FR | BEIN SPORT 1 HD', channel_number: 945, epg_data_id: 'epg-bein-1' };
+      const chFhd = { id: 946, uuid: 'u946', name: 'FR | BEIN SPORT 1 FHD', channel_number: 946, epg_data_id: 'epg-bein-1' };
+      const chSd = { id: 1044, uuid: 'u1044', name: 'FR | BEIN SPORT 1 SD', channel_number: 1044, epg_data_id: 'epg-bein-1' };
+      const chH265 = { id: 1053, uuid: 'u1053', name: 'FR | BEIN SPORTS 1 [H265]', channel_number: 1053, epg_data_id: 'epg-bein-1' };
+      const chSuperHd = { id: 1054, uuid: 'u1054', name: 'FR | BEIN SPORT 1 ˢᵁᴾᴱᴿᴴᴰ', channel_number: 1054, epg_data_id: 'epg-bein-1' };
+
+      expect(guideUtils.extractChannelQuality('FR | BEIN SPORT 1 ˢᵁᴾᴱᴿᴴᴰ')).toMatchObject({
+        label: 'SUPERHD',
+        rank: 4.2,
+        baseName: 'fr | bein sports 1',
+      });
+      expect(guideUtils.extractChannelQuality('FR | BEIN SPORT 1 SUPER HD')).toMatchObject({
+        label: 'SUPERHD',
+        rank: 4.2,
+        baseName: 'fr | bein sports 1',
+      });
+
+      const grouped = guideUtils.groupGuideChannels(
+        [chHd, chFhd, chSd, chH265, chSuperHd],
+        localTvgs,
+        epgs
+      );
+      expect(grouped).toHaveLength(1);
+      expect(grouped[0].isGroup).toBe(true);
+      expect(grouped[0].variants.map((v) => v.channel.id)).toEqual([
+        1054, 946, 1053, 945, 1044,
+      ]);
+      expect(grouped[0].variants.map((v) => v.qualityLabel)).toEqual([
+        'SUPERHD',
+        'FHD',
+        'H265',
+        'HD',
+        'SD',
+      ]);
+    });
   });
 });

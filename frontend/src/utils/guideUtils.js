@@ -39,7 +39,7 @@ const UNICODE_TAG_CHAR_REGEX = new RegExp(
 );
 
 const QUALITY_TOKEN_ATOM =
-  '(?:4K|UHD|FHD|1080P|H\\.?265|H\\.?264|HEVC|AVC|HD|720P|SD|VIP|BACKUP|RAW|HDR10|HDR|50FPS|60FPS)';
+  '(?:4K|UHD|SUPER\\s*HD|FHD|1080P|H\\.?265|H\\.?264|HEVC|AVC|HD|720P|SD|VIP|BACKUP|RAW|HDR10|HDR|50FPS|60FPS)';
 const CONCAT_QUALITY_SPLIT_REGEX = new RegExp(
   `(${QUALITY_TOKEN_ATOM})(?=${QUALITY_TOKEN_ATOM})`,
   'gi'
@@ -56,6 +56,7 @@ function normalizeChannelNameForQuality(channelName) {
 
 const QUALITY_RESOLUTIONS = [
   { regex: /\b(4k|uhd)\b/i, rank: 5 },
+  { regex: /\b(super\s*hd)\b/i, rank: 4.2, label: 'SUPERHD' },
   { regex: /\b(fhd|1080p)\b/i, rank: 4 },
   { regex: /\b(hd|720p)\b/i, rank: 2 },
   { regex: /\b(sd)\b/i, rank: 1 },
@@ -63,7 +64,7 @@ const QUALITY_RESOLUTIONS = [
 const CODEC_REGEX = /\b(h\.?265|hevc)\b/i;
 const EXTRA_TAG_REGEX = /\b(vip|backup|raw|hdr10|hdr|50fps|60fps)\b/gi;
 const STRIP_QUALITY_TOKENS_REGEX =
-  /\b(4k|uhd|fhd|1080p|h\.?265|h\.?264|hevc|avc|hd|720p|sd|vip|backup|raw|hdr10|hdr|50fps|60fps)\b/gi;
+  /\b(4k|uhd|super\s*hd|fhd|1080p|h\.?265|h\.?264|hevc|avc|hd|720p|sd|vip|backup|raw|hdr10|hdr|50fps|60fps)\b/gi;
 
 /**
  * Extract quality label, rank, optional extraTag, and normalized baseName from a channel name.
@@ -76,7 +77,7 @@ export function extractChannelQuality(channelName) {
   for (const entry of QUALITY_RESOLUTIONS) {
     const match = raw.match(entry.regex);
     if (match) {
-      resMatch = match[1].toUpperCase();
+      resMatch = entry.label || match[1].toUpperCase();
       resRank = entry.rank;
       break;
     }
