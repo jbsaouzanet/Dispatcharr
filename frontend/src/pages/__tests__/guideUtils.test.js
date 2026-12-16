@@ -1753,5 +1753,69 @@ describe('guideUtils', () => {
         grouped[0].variants.every((v) => !v.qualityLabel.includes('VIP VIP'))
       ).toBe(true);
     });
+
+    it('merges Unicode superscript quality tags (4KUHD) and singular/plural SPORT(S) variants', () => {
+      const chH265_1 = {
+        id: 1053,
+        uuid: 'u1053',
+        name: 'FR | BEIN SPORTS 1 [H265]',
+        channel_number: 1053,
+        epg_data_id: 'epg-bein-1',
+      };
+      const ch4k_1 = {
+        id: 1054,
+        uuid: 'u1054',
+        name: 'FR | BEIN SPORT 1 ⁴ᴷᵁᴴᴰ',
+        channel_number: 1054,
+        epg_data_id: 'epg-bein-1',
+      };
+      const chH265_2 = {
+        id: 1055,
+        uuid: 'u1055',
+        name: 'FR | BEIN SPORTS 2 [H265]',
+        channel_number: 1055,
+        epg_data_id: 'epg-bein-2',
+      };
+      const ch4k_2 = {
+        id: 1056,
+        uuid: 'u1056',
+        name: 'FR | BEIN SPORT 2 ⁴ᴷᵁᴴᴰ',
+        channel_number: 1056,
+        epg_data_id: 'epg-bein-2',
+      };
+      const localTvgs = {
+        'epg-bein-1': { tvg_id: 'bein1.fr', epg_source: 's1' },
+        'epg-bein-2': { tvg_id: 'bein2.fr', epg_source: 's1' },
+      };
+
+      expect(guideUtils.extractChannelQuality('FR | BEIN SPORT 1 ⁴ᴷᵁᴴᴰ')).toMatchObject({
+        label: '4K',
+        rank: 5,
+        baseName: 'fr | bein sports 1',
+      });
+      expect(guideUtils.extractChannelQuality('FR | BEIN SPORTS 1 [H265]')).toMatchObject({
+        label: 'H265',
+        rank: 3,
+        baseName: 'fr | bein sports 1',
+      });
+      expect(guideUtils.extractChannelQuality('Canal+ ᶠᴴᴰᴴ²⁶⁵')).toMatchObject({
+        label: 'FHD H265',
+        rank: 4.5,
+        baseName: 'canal+',
+      });
+
+      const grouped = guideUtils.groupGuideChannels(
+        [chH265_1, ch4k_1, chH265_2, ch4k_2],
+        localTvgs,
+        epgs
+      );
+
+      expect(grouped).toHaveLength(2);
+      expect(grouped[0].isGroup).toBe(true);
+      expect(grouped[0].variants.map((v) => v.channel.id)).toEqual([1054, 1053]);
+      expect(grouped[0].variants.map((v) => v.qualityLabel)).toEqual(['4K', 'H265']);
+      expect(grouped[1].isGroup).toBe(true);
+      expect(grouped[1].variants.map((v) => v.channel.id)).toEqual([1056, 1055]);
+    });
   });
 });

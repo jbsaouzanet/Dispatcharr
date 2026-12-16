@@ -14,6 +14,46 @@ import {
 } from './dateTimeUtils.js';
 import API from '../api.js';
 
+const UNICODE_SUPERSCRIPT_AND_SMALLCAPS_MAP = {
+  '⁰': '0', '¹': '1', '²': '2', '³': '3', '⁴': '4',
+  '⁵': '5', '⁶': '6', '⁷': '7', '⁸': '8', '⁹': '9',
+  'ᵃ': 'a', 'ᵇ': 'b', 'ᶜ': 'c', 'ᵈ': 'd', 'ᵉ': 'e',
+  'ᶠ': 'f', 'ᵍ': 'g', 'ʰ': 'h', 'ⁱ': 'i', 'ʲ': 'j',
+  'ᵏ': 'k', 'ˡ': 'l', 'ᵐ': 'm', 'ⁿ': 'n', 'ᵒ': 'o',
+  'ᵖ': 'p', 'ʳ': 'r', 'ˢ': 's', 'ᵗ': 't', 'ᵘ': 'u',
+  'ᵛ': 'v', 'ʷ': 'w', 'ˣ': 'x', 'ʸ': 'y', 'ᶻ': 'z',
+  'ᴬ': 'A', 'ᴮ': 'B', 'ᴰ': 'D', 'ᴱ': 'E', 'ᴳ': 'G',
+  'ᴴ': 'H', 'ᴵ': 'I', 'ᴶ': 'J', 'ᴷ': 'K', 'ᴸ': 'L',
+  'ᴹ': 'M', 'ᴺ': 'N', 'ᴼ': 'O', 'ᴾ': 'P', 'ᴿ': 'R',
+  'ᵀ': 'T', 'ᵁ': 'U', 'ⱽ': 'V', 'ᵂ': 'W',
+  'ᴀ': 'A', 'ʙ': 'B', 'ᴄ': 'C', 'ᴅ': 'D', 'ᴇ': 'E',
+  'ꜰ': 'F', 'ɢ': 'G', 'ʜ': 'H', 'ɪ': 'I', 'ᴊ': 'J',
+  'ᴋ': 'K', 'ʟ': 'L', 'ᴍ': 'M', 'ɴ': 'N', 'ᴏ': 'O',
+  'ᴘ': 'P', 'ʀ': 'R', 'ꜱ': 'S', 'ᴛ': 'T', 'ᴜ': 'U',
+  'ᴠ': 'V', 'ᴡ': 'W', 'ʏ': 'Y', 'ᴢ': 'Z',
+};
+
+const UNICODE_TAG_CHAR_REGEX = new RegExp(
+  `[${Object.keys(UNICODE_SUPERSCRIPT_AND_SMALLCAPS_MAP).join('')}]`,
+  'g'
+);
+
+const QUALITY_TOKEN_ATOM =
+  '(?:4K|UHD|FHD|1080P|H\\.?265|H\\.?264|HEVC|AVC|HD|720P|SD|VIP|BACKUP|RAW|HDR10|HDR|50FPS|60FPS)';
+const CONCAT_QUALITY_SPLIT_REGEX = new RegExp(
+  `(${QUALITY_TOKEN_ATOM})(?=${QUALITY_TOKEN_ATOM})`,
+  'gi'
+);
+
+function normalizeChannelNameForQuality(channelName) {
+  const mapped = String(channelName || '').replace(
+    UNICODE_TAG_CHAR_REGEX,
+    (ch) => UNICODE_SUPERSCRIPT_AND_SMALLCAPS_MAP[ch] || ch
+  );
+  // Split glued quality/codec tokens (e.g. "4KUHD", "FHDH265") so \b word-boundary regexes match.
+  return mapped.replace(CONCAT_QUALITY_SPLIT_REGEX, '$1 ');
+}
+
 const QUALITY_RESOLUTIONS = [
   { regex: /\b(4k|uhd)\b/i, rank: 5 },
   { regex: /\b(fhd|1080p)\b/i, rank: 4 },
@@ -21,15 +61,15 @@ const QUALITY_RESOLUTIONS = [
   { regex: /\b(sd)\b/i, rank: 1 },
 ];
 const CODEC_REGEX = /\b(h\.?265|hevc)\b/i;
-const EXTRA_TAG_REGEX = /\b(vip|backup|raw|50fps|60fps)\b/gi;
+const EXTRA_TAG_REGEX = /\b(vip|backup|raw|hdr10|hdr|50fps|60fps)\b/gi;
 const STRIP_QUALITY_TOKENS_REGEX =
-  /\b(4k|uhd|fhd|1080p|h\.?265|hevc|hd|720p|sd|vip|backup|raw|50fps|60fps)\b/gi;
+  /\b(4k|uhd|fhd|1080p|h\.?265|h\.?264|hevc|avc|hd|720p|sd|vip|backup|raw|hdr10|hdr|50fps|60fps)\b/gi;
 
 /**
  * Extract quality label, rank, optional extraTag, and normalized baseName from a channel name.
  */
 export function extractChannelQuality(channelName) {
-  const raw = String(channelName || '');
+  const raw = normalizeChannelNameForQuality(channelName);
 
   let resMatch = null;
   let resRank = 0;
@@ -65,6 +105,8 @@ export function extractChannelQuality(channelName) {
   }
 
   const baseName = raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
     .replace(/\[[^\]]*\]/g, ' ')
     .replace(STRIP_QUALITY_TOKENS_REGEX, ' ')
     .replace(/\(\s*\)/g, ' ')
@@ -74,7 +116,8 @@ export function extractChannelQuality(channelName) {
     .replace(/^[\s|:-]+|[\s|:-]+$/g, '')
     .replace(/\s+/g, ' ')
     .trim()
-    .toLowerCase();
+    .toLowerCase()
+    .replace(/\bsport\b/g, 'sports');
 
   return { label, rank, baseName, extraTag };
 }
